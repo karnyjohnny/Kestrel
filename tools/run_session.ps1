@@ -7,6 +7,7 @@ param(
     [int]$ReuseSeconds = 120,
     [switch]$Play,
     [switch]$FreeTier,
+    [switch]$NoRustTrace,
     [int]$MaxAttempts = 4
 )
 
@@ -106,7 +107,11 @@ if ($Client -in @('kobuz', 'both')) {
 if ($Client -in @('rust', 'both')) {
     $log = Join-Path $OutDir 'rust_probe.log'
     $env:GFN_SESSION_AUTH_DIR = $probeState
-    $env:OPENNOW_NVST_TRACE = '1'
+    if ($NoRustTrace) {
+        Remove-Item Env:OPENNOW_NVST_TRACE -ErrorAction SilentlyContinue
+    } else {
+        $env:OPENNOW_NVST_TRACE = '1'
+    }
     $handoffText = Get-Content -LiteralPath $handoff -Raw
     Push-Location (Join-Path $root 'probe_kit')
     try {
