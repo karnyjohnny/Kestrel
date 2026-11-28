@@ -214,6 +214,16 @@ struct D3D11Player::Impl {
         safe_release(back);
         if (FAILED(hr)) { error = "CreateRenderTargetView=" + hr_string(hr); return false; }
 
+        // Wyprzedzam pierwszą ramkę o jeden czarny prezent. Bez tego pierwszy
+        // obraz trafia w niewygrzany swapchain i może zostać pokazany jako
+        // niepełna/rozwieźliwa karta backbuffera.
+        context->OMSetRenderTargets(1, &rtv, nullptr);
+        const float black[4] = {0, 0, 0, 1};
+        context->ClearRenderTargetView(rtv, black);
+        hr = swap->Present(0, 0);
+        context->Flush();
+        if (FAILED(hr)) { error = "WarmPresent=" + hr_string(hr); return false; }
+
         ID3DBlob* blob = nullptr;
         if (!compile_shader(device, kVertexShader, "vs_4_0", &blob, error)) return false;
         hr = device->CreateVertexShader(blob->GetBufferPointer(), blob->GetBufferSize(),
