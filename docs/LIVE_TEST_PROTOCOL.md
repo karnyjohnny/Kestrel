@@ -34,7 +34,12 @@ zapisywać ręcznie:
    (`report.md` + `data.json`); ścieżka idzie do schowka — wystarczy wkleić
    ją do czatu zamiast wypełniać szablon z §2.
 
-Harness sam dołącza dane systemowe (`tools/collect_system_info.ps1`).
+Harness sam zbiera:
+- dane systemowe (`tools/collect_system_info.ps1`) przy zapisie,
+- **CPU systemu i procesu kobuz co 2 s od momentu NOW do zapisu**
+  (`tools/sample_cpu.py` → `cpu_samples.csv`, wklejane do `report.md`),
+  razem z top-5 procesów, wątkami i handle'ami kobuza.
+
 Zrzuty taskmgr i zasilania dorzucasz ręcznie do tego samego folderu.
 
 | Test | KOBUZ_INPUT_TIMING | KOBUZ_MOUSE_FLUSH_MS | KOBUZ_THREAD_PRIORITY | Czas | Folder |
