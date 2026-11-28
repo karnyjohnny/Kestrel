@@ -42,6 +42,25 @@
 4. Nie ruszaj SRTP/PRF/KDF/IV/KMI ani kolejki audio bez `--selftest`
    i `--audio-probe` (wynik `ok=8/8` musi zostać).
 
+## Zrzuty ekranu od użytkownika (dodane do repo)
+Katalog: **`tests/screenshots/`** (5 plików PNG):
+
+- `Screenshot_20261128_110602_251.png` — wczesna sesja, przed zmianami.
+- `Screenshot_20261128_133333_373.png` — wczesna sesja, przed zmianami.
+- `Screenshot_20261128_150755_252.png` — ekran launchera Endfield po zmianach:
+  góra obrazu w miarę czysta, ale dolna środkowa część ma duże blokowe
+  zniekształcenia i „rozjechane" kafelki; widać też komunikat launchera
+  „Launch with DirectX 11 (use if encounters issues)".
+- `Screenshot_20261128_150804_905.png` — kolejny kadr z tej samej sesji.
+- `Screenshot_20261128_150849_318.png` — najcięższy przypadek: duże białe
+  poziome pasy, czarne obszary i częściowo odtworzone napisy
+  („HYPERS... / MOUNT... CONTOUR"); wygląda jak uszkodzone makrobloki
+  albo zły backbuffer, nie jak zwykłe rozmycie kompresji.
+
+Uwaga: zrzuty są z sesji **po** Twoim wczesnym `Present()`. Nie zakładaj z
+góry, że warm-present pomógł — użytkownik mówi, że glitch'e są gorsze i gra
+jest niegrywalna. Zacznij od porównania z dwoma starszymi zrzutami.
+
 ## Twarde zasady
 - Nie cofaj commitów ani nie wprowadzaj poprawek „na ślepo" — użytkownik
   wyraźnie powiedział: nie naprawiać do zrzutów.
