@@ -15,6 +15,28 @@ ctest --test-dir build --output-on-failure
 Zmienne środowiskowe ustawiane są **tylko** przez agenta przed odpaleniem
 `run_session.ps1`. Użytkownik nic nie zmienia w konsoli.
 
+## 0b. Pomiar czasu — live harness (użytkownik)
+
+Uruchom `tools\live_harness.bat` (lub `python tools\live_harness.py`) na początku
+każdego testu. To małe okienko z przyciskami i stoperami — nie trzeba nic
+zapisywać ręcznie:
+
+1. Wpisz **Test ID** (np. `1A`), wybierz zasilanie i przeglądarkę.
+2. W momencie kliknięcia **Launch** naciśnij **NOW — START STREAMU** — zapisze
+   datę i godzinę z milisekundami.
+3. Pięć stoperów (START → STOP) domyślnie: *wejście do świata*, *pełny ruch
+   L→P*, *gwałtowne ruchy*, *długi płynny ruch*, *przejście w tło + powrót*.
+   Nazwy można zmieniać; każdy STOP wypisuje np. `Stoper 10.43s` i znacznik
+   czasu w dzienniku.
+4. W polu „Notatki z gry" wpisz, co dokładnie robiłeś.
+5. Po teście uzupełnij listę rozwijaną organoleptykę i naciśnij
+   **ZAPISZ RAPORT**. Pliki trafią do `captures/<Test ID>_harness/`
+   (`report.md` + `data.json`); ścieżka idzie do schowka — wystarczy wkleić
+   ją do czatu zamiast wypełniać szablon z §2.
+
+Harness sam dołącza dane systemowe (`tools/collect_system_info.ps1`).
+Zrzuty taskmgr i zasilania dorzucasz ręcznie do tego samego folderu.
+
 | Test | KOBUZ_INPUT_TIMING | KOBUZ_MOUSE_FLUSH_MS | KOBUZ_THREAD_PRIORITY | Czas | Folder |
 |---|---|---|---|---|---|
 | 1A | 1 | nie ustawione (4 ms) | nie ustawione (priorytety ON) | 180 s | `captures/test_new_4ms_1` |
