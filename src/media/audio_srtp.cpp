@@ -1,7 +1,9 @@
 #include "media/audio_srtp.h"
 
 #include <algorithm>
+#include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <iostream>
 
 #include <mbedtls/cipher.h>
@@ -154,8 +156,11 @@ bool AudioSrtpReceiver::set_material(std::span<const std::uint8_t> kmi,
     }
     // KMI = [client_key | server_key | client_salt | server_salt].
     // Odbior uzywa polowki nadawcy (server), gdy klient jest DTLS active.
+    // KMI = [client_key(K) | server_key(K) | client_salt(S) | server_salt(S)].
+    // Klient aktywny -> polowka serwera: klucz K, salt 2K+S.
     const std::size_t half = client_active ? key_length : 0;
-    const std::size_t salt_half = client_active ? key_length + salt_length : 2 * key_length;
+    const std::size_t salt_half = client_active ? 2 * key_length + salt_length
+                                                : 2 * key_length;
     const auto master_key = kmi.subspan(half, key_length);
     const auto master_salt = kmi.subspan(salt_half, salt_length);
 
@@ -190,6 +195,15 @@ bool AudioSrtpReceiver::set_material(std::span<const std::uint8_t> kmi,
     have_sequence_ = false;
     highest_extended_ = 0;
     rollover_counter_ = 0;
+    if (std::getenv("KOBUZ_AUDIO_DUMP") != nullptr) {
+        std::ofstream dump("kobuz_debug/audio_session_key.bin", std::ios::binary);
+        if (dump) {
+            dump.write(reinterpret_cast<const char*>(cipher_key_.data()),
+                       static_cast<std::streamsize>(cipher_key_.size()));
+            dump.write(reinterpret_cast<const char*>(session_salt_.data()),
+                       static_cast<std::streamsize>(session_salt_.size()));
+        }
+    }
     KLOG("audio", "SRTP gotowy profile=0x" << std::hex << profile << std::dec
          << " klucz=" << key_length << " B salt=" << salt_length << " B tag=" << tag_length_);
     return true;
@@ -365,6 +379,56 @@ int audio_srtp_selftest() {
         }
     }
     mbedtls_cipher_free(&context);
+
+    // RFC 7714 §16.2.2: AEAD_AES_256_GCM decryption wektor.
+    const auto gcm_salt = bytes::from_hex("517569642070726f2071756f");
+    const auto gcm_expected_iv = bytes::from_hex("51753c6580c2726f20718414");
+    const auto gcm_key = bytes::from_hex(
+        "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f");
+    const auto gcm_packet = bytes::from_hex(
+        "8040f17b8041f8d35501a0b232b1de78a822fe12ef9f78fa332e33aa"
+        "b18012389a58e2f3b50b2a0276ffae0f1ba63799b87b7aa3db36dfff"
+        "d6b0f9bb7878d7a76c13");
+    if (!gcm_salt || !gcm_expected_iv || !gcm_key || !gcm_packet ||
+        gcm_salt->size() != 12) {
+        return failures + 1;
+    }
+    const auto iv = gcm_iv(*gcm_salt, 0x5501a0b2, 0, 0xf17b);
+    {
+        std::string xored;
+        for (std::size_t i = 0; i < iv.size(); ++i) {
+            char text[4]{};
+            std::snprintf(text, sizeof(text), "%02x", (*gcm_salt)[i] ^ iv[i]);
+            xored += text;
+        }
+        std::cerr << "  RFC salt: " << bytes::to_hex(*gcm_salt)
+                  << " xor=" << xored << " ivbytes=";
+        for (auto b : iv) std::cerr << static_cast<unsigned>(b) << ' ';
+        std::cerr << '\n';
+    }
+    if (std::vector<std::uint8_t>(iv.begin(), iv.end()) != *gcm_expected_iv) {
+        std::cerr << "  RFC IV: " << bytes::to_hex(iv) << " != "
+                  << bytes::to_hex(*gcm_expected_iv) << '\n';
+        ++failures;
+    }
+    // Ostatnie 16 B to tag GCM; dane od 12 do size-16 to szyfrogram.
+    std::vector<std::uint8_t> plain(gcm_packet->size() - 16, 0);
+    mbedtls_gcm_context gcm{};
+    mbedtls_gcm_init(&gcm);
+    int result = mbedtls_gcm_setkey(&gcm, MBEDTLS_CIPHER_ID_AES,
+                                    gcm_key->data(), 256);
+    if (result == 0) {
+        result = mbedtls_gcm_auth_decrypt(
+            &gcm, gcm_packet->size() - 12 - 16, iv.data(), iv.size(),
+            gcm_packet->data(), 12,
+            gcm_packet->data() + gcm_packet->size() - 16, 16,
+            gcm_packet->data() + 12, plain.data() + 12);
+    }
+    mbedtls_gcm_free(&gcm);
+    if (result != 0) {
+        std::cerr << "  RFC GCM auth_decrypt result=" << result << '\n';
+        ++failures;
+    }
     return failures;
 }
 

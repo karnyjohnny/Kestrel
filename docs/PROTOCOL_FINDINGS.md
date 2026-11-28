@@ -756,3 +756,20 @@ Uwaga: w kliencie Rusta anti-AFK nadal wysyla `mouse_relative(1,0)` co 2 s
 W kobuzie anti-AFK to F13 (VK 0x7C) co 60 s i wylacznie przy overlayzie.
 Stary komunikat startowy „anti-AFK (jiggle 2 s, klik 5 s)" byl nieprawdziwy
 — poprawiony na „anti-AFK F13 tylko w overlayzie".
+
+### Rozwiązanie zagadki audio: zły offset saltu w KMI (2026-11-28)
+
+`AudioSrtpReceiver::set_material` pobierał server-write salt z offsetu
+`key_length + salt_length`, aleRFC 5764 uklada KMI jako
+`[client_key(K) | server_key(K) | client_salt(S) | server_salt(S)]`.
+Prawidlowy offset polowki serwera to `2*K + S` (klienta: `2*K`).
+Przez to wszystkie wczesniejsze probyy uzywaly niewlasciwego saltu i zadna
+odmiana profilu/tagu nie moga byla zadziałać.
+
+Dowód: po poprawce `kobuz --audio-probe` na zrzucie z klienta Rusta
+(KMI 88 B, profil AEAD_AES_256_GCM) daje **8/8 uwierzytelnionych**
+pakietów z naglowkiem RED `0x6f`. Kryptografia (PRF, KDF, IV GCM/CM)
+jest więc poprawna — wektory RFC 3711 B.2/B.3 i RFC 7714 16.2.2 przechodzą.
+
+Pozostaje dopasowanie profilunegocjowanego przez nasz klient (0x0001 CM)
+do tego, co serwer faktycznie uzywa dla audio (Rust negocjuje 0x0008 GCM).

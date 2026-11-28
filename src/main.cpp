@@ -1104,6 +1104,17 @@ int audio_probe(const char* dump_path, const char* kmi_path,
             std::string error;
             if (!receiver.set_material(*variant.kmi, variant.profile, active, error,
                                        variant.tag)) continue;
+            if (variant.profile == 0x0006 && active) {
+                std::ofstream key_file("kobuz_debug/probe_gcm_key.bin", std::ios::binary);
+                if (key_file) {
+                    const auto& key = receiver.cipher_key();
+                    const auto& salt = receiver.session_salt();
+                    key_file.write(reinterpret_cast<const char*>(key.data()),
+                                   static_cast<std::streamsize>(key.size()));
+                    key_file.write(reinterpret_cast<const char*>(salt.data()),
+                                   static_cast<std::streamsize>(salt.size()));
+                }
+            }
             if (variant.profile == 0x0001 || variant.profile == 0x0002) {
                 for (std::uint32_t ssrc = 0; ssrc < 8; ++ssrc) {
                     for (std::uint32_t roc = 0; roc < 3; ++roc) {

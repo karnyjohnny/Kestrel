@@ -34,6 +34,8 @@ public:
     std::uint64_t authenticated_packets() const noexcept { return authenticated_; }
     std::uint64_t failed_packets() const noexcept { return failed_; }
     std::string key_fingerprint() const;  // SHA-256 kluczy, bez tajemnicy
+    const std::vector<std::uint8_t>& cipher_key() const { return cipher_key_; }
+    const std::vector<std::uint8_t>& session_salt() const { return session_salt_; }
 
     // Tylko do analizy offline: wymuszenie startowego ROC.
     void set_initial_roc(std::uint32_t roc) { rollover_counter_ = roc; }
