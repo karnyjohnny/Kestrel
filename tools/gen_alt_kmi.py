@@ -12,8 +12,9 @@ def prf(secret: bytes, label: bytes, seed: bytes, length: int) -> bytes:
     out = bytearray()
     a = hmac.new(secret, label_seed, hashlib.sha256).digest()
     while len(out) < length:
-        a = hmac.new(secret, a, hashlib.sha256).digest()
         out += hmac.new(secret, a + label_seed, hashlib.sha256).digest()
+        if len(out) < length:
+            a = hmac.new(secret, a, hashlib.sha256).digest()
     return bytes(out[:length])
 
 
@@ -23,11 +24,18 @@ def main() -> None:
     master = bytes.fromhex((DBG / "dtls_keys.txt").read_text().strip().splitlines()[-1].split()[2])
 
     label = b"EXTRACTOR-dtls_srtp"
-    for name, seed in [("swap", server_random + client_random),
-                       ("client_only", client_random),
-                       ("server_only", server_random)]:
+    variants = [
+        ("swap", server_random + client_random, label),
+        ("client_only", client_random, label),
+        ("server_only", server_random, label),
+        ("ctx0", client_random + server_random + b"\x00\x00", label),
+        ("exporter", client_random + server_random, b"EXPORTER-dtls_srtp"),
+        ("ctx0_exporter", client_random + server_random + b"\x00\x00",
+         b"EXPORTER-dtls_srtp"),
+    ]
+    for name, seed, lbl in variants:
         for length in (60, 88):
-            kmi = prf(master, label, seed, length)
+            kmi = prf(master, lbl, seed, length)
             (DBG / f"kmi_{name}_{length}.bin").write_bytes(kmi)
             print(f"kmi_{name}_{length}.bin sha={hashlib.sha256(kmi).hexdigest()[:16]}")
 

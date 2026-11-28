@@ -57,16 +57,23 @@ bool parse_red(std::span<const std::uint8_t> payload,
     }
     if (header_offset >= payload.size() || headers.empty()) return false;
     offset = header_offset + 1;  // +1 za naglowek pierwotny
+    std::size_t total_redundant = 0;
+    for (const auto& [_, length] : headers) total_redundant += length;
+    if (offset + total_redundant > payload.size()) return false;
+    // GFN (inaczej niz RFC 2198) umieszcza dane redundantne PO danych
+    // pierwotnych — primary to srodkowy fragment, nie koncowka.
+    const std::size_t primary_end = payload.size() - total_redundant;
+    if (primary_end <= offset || primary_end - offset > kMaxOpusBytes) return false;
+    primary.assign(payload.begin() + static_cast<std::ptrdiff_t>(offset),
+                   payload.begin() + static_cast<std::ptrdiff_t>(primary_end));
     redundant.clear();
+    std::size_t block_offset = primary_end;
     for (const auto& [timestamp_offset, length] : headers) {
-        if (offset + length > payload.size()) return false;
         redundant.push_back({timestamp_offset,
-                             std::vector<std::uint8_t>(payload.begin() + static_cast<std::ptrdiff_t>(offset),
-                                                       payload.begin() + static_cast<std::ptrdiff_t>(offset + length))});
-        offset += length;
+                             std::vector<std::uint8_t>(payload.begin() + static_cast<std::ptrdiff_t>(block_offset),
+                                                       payload.begin() + static_cast<std::ptrdiff_t>(block_offset + length))});
+        block_offset += length;
     }
-    if (offset >= payload.size() || payload.size() - offset > kMaxOpusBytes) return false;
-    primary.assign(payload.begin() + static_cast<std::ptrdiff_t>(offset), payload.end());
     return true;
 }
 
@@ -133,6 +140,9 @@ bool AudioRx::configure(std::span<const std::uint8_t> kmi, std::uint16_t dtls_pr
     // czy problem lezy w wyborze polowki, czy w samym eksporterze.
     impl_->candidates.clear();
     { std::ofstream cleared("kobuz_debug/audio_rtp_probe.bin", std::ios::binary); }
+    // RFC 7714 przypisuje AEAD_AES_256_GCM do 0x0008; mbedTLS nazywa ten
+    // sam suite 0x0006 — naszReceiver rozpoznaje 0x0006.
+    if (dtls_profile == 0x0008) dtls_profile = 0x0006;
     const bool sides[] = {true, false};
     for (bool active_side : sides) {
         impl_->candidates.emplace_back();  // AudioSrtpReceiver nie jest ruchomy

@@ -95,7 +95,8 @@ std::string build_announce(const AnnounceInput& i) {
     s << "a=x-nv-runtime.audioSrtp:0\r\n"
          "a=x-nv-runtime.micSrtp:0\r\n"
          "a=x-nv-runtime.mouseCursorCapture:3\r\n"
-         "a=x-nv-runtime.mimicRemoteCursor:0\r\n";
+         "a=x-nv-runtime.mimicRemoteCursor:0\r\n"
+         "a=x-nv-runtime.videoSrtp:1\r\n";
     s << "a=x-nv-runtime.encryptionKey:" << i.encryption_key_hex << "\r\n";
     s << "a=x-nv-runtime.encryptionKeyId:" << i.encryption_key_id << "\r\n";
     s << "a=x-nv-general.clientPorts.video:0\r\n"
@@ -104,7 +105,15 @@ std::string build_announce(const AnnounceInput& i) {
          "a=x-nv-general.clientPorts.control:0\r\n"
          "a=x-nv-general.clientPorts.bundle:0\r\n"
          "a=x-nv-general.clientPorts.session:0\r\n";
+    s << "a=x-nv-general.clientPorts.useReserved:1\r\n"
+         "a=x-nv-general.clientPorts.fallbackDynamic:1\r\n";
     s << "a=x-nv-general.clientPorts.localAddress:" << i.local_address << "\r\n";
+    s << "a=x-nv-general.nativeRtcOnBundlePort:1\r\n"
+         "a=x-nv-general.rtcVideoOnNativeBundle:0\r\n"
+         "a=x-nv-general.rtcAudioOnNativeBundle:1\r\n"
+         "a=x-nv-general.rtcDataChannelOnNativeBundle:1\r\n"
+         "a=x-nv-general.enableUnifiedSocket:0\r\n"
+         "a=x-nv-general.rtcpOnSctp:1\r\n";
     s << "a=x-nv-general.clientPorts.useReserved:1\r\n"
          "a=x-nv-general.clientPorts.fallbackDynamic:1\r\n";
     s << "a=x-nv-general.clientBundlePort:" << i.client_bundle_port << "\r\n";

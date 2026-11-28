@@ -62,6 +62,9 @@ private:
     bool connected_ = false;
 };
 
+// Test zgodnosci naszego PRF z mbedtls_ssl_tls_prf (zwraca liczbe bledow).
+int dtls_prf_selftest();
+
 // Zamienia "AA:BB:.." na 32 bajty; akceptuje tez ciaglly hex.
 bool parse_fingerprint(std::string_view text, std::array<std::uint8_t, 32>& out);
 

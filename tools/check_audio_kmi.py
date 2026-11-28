@@ -18,8 +18,9 @@ def prf(secret: bytes, label: bytes, seed: bytes, length: int) -> bytes:
     out = bytearray()
     a = hmac.new(secret, label_seed, hashlib.sha256).digest()
     while len(out) < length:
-        a = hmac.new(secret, a, hashlib.sha256).digest()
         out += hmac.new(secret, a + label_seed, hashlib.sha256).digest()
+        if len(out) < length:
+            a = hmac.new(secret, a, hashlib.sha256).digest()
     return bytes(out[:length])
 
 

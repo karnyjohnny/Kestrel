@@ -773,3 +773,19 @@ jest więc poprawna — wektory RFC 3711 B.2/B.3 i RFC 7714 16.2.2 przechodzą.
 
 Pozostaje dopasowanie profilunegocjowanego przez nasz klient (0x0001 CM)
 do tego, co serwer faktycznie uzywa dla audio (Rust negocjuje 0x0008 GCM).
+
+### Główna przyczyna błędu audio: PRF pomijał pierwszy blok (2026-11-28)
+
+Nasz `tls12_prf_sha256` liczył najpierw `A(2)=HMAC(secret,A(1))`, a dopiero
+potem `HMAC(secret,A(2)||label||seed)`. RFC 5246 wymaga odwrotnie:
+`P(1)=HMAC(secret,A(1)||label||seed)`, potem `A(2)`. Przez to wyexportowany
+KMI był przesunięty o jeden blok SHA-256 i żaden klucz audio nie pasował,
+choć testy „własny PRF vs Python" przechodziły (oba miały ten sam błąd).
+
+Dowód: `audio-probe` porównuje nasz PRF z `mbedtls_ssl_tls_prf`
+(używanym przez działający C11 `kn_dtls.c`) — po poprawce ZGODNE.
+Dodano golden test `dtls_prf_selftest()` w `--selftest`.
+
+W tym samym miejscu eksporter przestał polegać na własnym parsowaniu
+ClientHello/ServerHello z kabla — bierze master secret i oba randomy
+bezpośrednio z callbacku `mbedtls_ssl_set_export_keys_cb`, tak jak C11.

@@ -8,6 +8,7 @@
 #include "input/nvst_input.h"
 #include "media/audio_srtp.h"
 #include "media/wire.h"
+#include "net/dtls_client.h"
 #include "net/stun.h"
 
 #include <array>
@@ -201,6 +202,7 @@ void test_nvst_input() {
     check(bytes::to_hex(input::control_keepalive(0)) == "0002040000000000",
           "NVST input: keepalive golden");
     check(media::audio_srtp_selftest() == 0, "Audio SRTP: wektory RFC 3711 B.2/B.3");
+    check(net::dtls_prf_selftest() == 0, "DTLS PRF: zgodnosc z mbedtls_ssl_tls_prf");
     const auto afk = input::anti_afk_pulse(0x015b15b1);
     check(afk.size() == 2, "NVST input: anti-AFK to 2 komunikaty (F13 down/up)");
     check(afk[0].size() == 52 && afk[0][16] == 0x03 &&

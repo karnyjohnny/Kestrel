@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdlib>
 #include <cstring>
 #include <deque>
 #include <fstream>
@@ -52,6 +53,8 @@ struct DtlsClientImpl {
     // zeby moc wyexportowac KMI roznych dlugosci z tej samej sesji.
     std::array<std::uint8_t, 48> master_secret{};
     bool have_master_secret = false;
+    std::array<std::uint8_t, 48> callback_master{};
+    bool have_callback_master = false;
     std::array<std::uint8_t, 32> client_random{};
     std::array<std::uint8_t, 32> server_random{};
     bool have_client_random = false;
@@ -62,6 +65,9 @@ struct DtlsClientImpl {
 // potrzebne do eksportera RFC 5705; czytamy je z kabli, nie z prywatnych
 // struktur mbedTLS.
 void capture_hello_randoms(std::span<const std::uint8_t> datagram, DtlsClientImpl& impl) {
+    // Callback mbedTLS jest zrodlem prawdy — nie nadpisujemy go danymi
+    // z kabla (moga przyjsc retransmisje/nowe ServerHello).
+    if (impl.have_callback_master) return;
     std::size_t offset = 0;
     while (offset + 13 <= datagram.size()) {
         const std::size_t record_len = (static_cast<std::size_t>(datagram[offset + 11]) << 8) |
@@ -76,6 +82,8 @@ void capture_hello_randoms(std::span<const std::uint8_t> datagram, DtlsClientImp
             auto& target = hs[0] == 1 ? impl.client_random : impl.server_random;
             auto& have = hs[0] == 1 ? impl.have_client_random : impl.have_server_random;
             std::copy_n(random, 32, target.begin());
+            KLOG("crypto", "DTLS hello type=" << static_cast<unsigned>(hs[0])
+                 << " random=" << bytes::to_hex(target).substr(0, 24));
             have = true;
         }
         offset += 13 + record_len;
@@ -102,9 +110,9 @@ bool tls12_prf_sha256(std::span<const std::uint8_t> secret, std::string_view lab
     mbedtls_md_hmac_finish(&context, a.data());
     std::size_t produced = 0;
     while (produced < out_len) {
-        mbedtls_md_hmac_starts(&context, secret.data(), secret.size());
-        mbedtls_md_hmac_update(&context, a.data(), a.size());
-        mbedtls_md_hmac_finish(&context, a.data());
+        // RFC 5246: P(1) = HMAC(secret, A(1) || label || seed) — najpierw
+        // blk, potem A(i+1). Poprzednia wersja liczyla A(2) przed P(1) i
+        // przez to KMI audio bylo przesuniete o jeden blok SHA-256.
         mbedtls_md_hmac_starts(&context, secret.data(), secret.size());
         mbedtls_md_hmac_update(&context, a.data(), a.size());
         mbedtls_md_hmac_update(&context, label_seed.data(), label_seed.size());
@@ -113,9 +121,27 @@ bool tls12_prf_sha256(std::span<const std::uint8_t> secret, std::string_view lab
         const std::size_t count = std::min<std::size_t>(block.size(), out_len - produced);
         std::copy_n(block.begin(), count, out + produced);
         produced += count;
+        if (produced < out_len) {
+            mbedtls_md_hmac_starts(&context, secret.data(), secret.size());
+            mbedtls_md_hmac_update(&context, a.data(), a.size());
+            mbedtls_md_hmac_finish(&context, a.data());
+        }
     }
     mbedtls_md_free(&context);
     return true;
+}
+
+int dtls_prf_selftest() {
+    std::array<std::uint8_t, 48> secret{};
+    std::array<std::uint8_t, 64> seed{};
+    for (std::size_t i = 0; i < secret.size(); ++i) secret[i] = static_cast<std::uint8_t>(i);
+    for (std::size_t i = 0; i < seed.size(); ++i) seed[i] = static_cast<std::uint8_t>(0xa0 + i);
+    std::vector<std::uint8_t> ours(96, 0), reference(96, 0);
+    if (!tls12_prf_sha256(secret, "EXTRACTOR-dtls_srtp", seed, ours.data(), ours.size())) return 1;
+    if (mbedtls_ssl_tls_prf(MBEDTLS_SSL_TLS_PRF_SHA256, secret.data(), secret.size(),
+                            "EXTRACTOR-dtls_srtp", seed.data(), seed.size(),
+                            reference.data(), reference.size()) != 0) return 1;
+    return ours == reference ? 0 : 1;
 }
 
 namespace {
@@ -178,9 +204,19 @@ int timer_get(void* context) {
 void export_keys_for_wireshark(void* context, mbedtls_ssl_key_export_type type,
                                const unsigned char* secret, std::size_t secret_len,
                                const unsigned char client_random[32],
-                               const unsigned char[32], mbedtls_tls_prf_types) {
+                               const unsigned char server_random[32], mbedtls_tls_prf_types) {
     if (type != MBEDTLS_SSL_KEY_EXPORT_TLS12_MASTER_SECRET) return;
     auto* impl = static_cast<DtlsClientImpl*>(context);
+    // Dokladnie jak w dzialajacym kliencie C11 (kn_dtls.c): wartosci
+    // eksportera pochodza z callbacku mbedTLS, nie z parsowania kabla.
+    if (secret_len == 48) {
+        std::copy_n(secret, 48, impl->callback_master.begin());
+        impl->have_callback_master = true;
+    }
+    std::copy_n(client_random, 32, impl->client_random.begin());
+    std::copy_n(server_random, 32, impl->server_random.begin());
+    impl->have_client_random = true;
+    impl->have_server_random = true;
     if (impl->keylog_path.empty()) return;
     std::ofstream output(impl->keylog_path, std::ios::app);
     if (!output) return;
@@ -338,10 +374,24 @@ bool DtlsClient::handshake(UdpSocket& socket, const sockaddr_in& peer,
     mbedtls_ssl_conf_ciphersuites(&impl.config, kCipherSuites);
     mbedtls_ssl_conf_rng(&impl.config, mbedtls_ctr_drbg_random, &impl.ctr_drbg);
 #ifdef MBEDTLS_SSL_DTLS_SRTP
-    // Profil 0x0001 (AES128_CM_HMAC_SHA1_80) - jedyny obojetny dla mbedTLS 3.6.
-    static const mbedtls_ssl_srtp_profile profiles[] = {
-        MBEDTLS_TLS_SRTP_AES128_CM_HMAC_SHA1_80, MBEDTLS_TLS_SRTP_UNSET};
-    result = mbedtls_ssl_conf_dtls_srtp_protection_profiles(&impl.config, profiles);
+    // Serwer audio uzywa AEAD_AES_256_GCM (0x0008), tak jak w kliencie Rust.
+    // mbedTLS 3.6 zna tylko 0x0001/0x0002/0x0005/0x0006, wiec listę
+    // ustawiamy bezposrednio (mamy MBEDTLS_ALLOW_PRIVATE_ACCESS).
+    static const mbedtls_ssl_srtp_profile profiles_gcm[] = {
+        static_cast<mbedtls_ssl_srtp_profile>(0x0008),
+        MBEDTLS_TLS_SRTP_AES128_CM_HMAC_SHA1_80,
+        MBEDTLS_TLS_SRTP_UNSET};
+    static const mbedtls_ssl_srtp_profile profiles_old[] = {
+        MBEDTLS_TLS_SRTP_AES128_CM_HMAC_SHA1_80,
+        MBEDTLS_TLS_SRTP_UNSET};
+    if (std::getenv("KOBUZ_DTLS_GCM_PROFILE") != nullptr) {
+        impl.config.MBEDTLS_PRIVATE(dtls_srtp_profile_list) = profiles_gcm;
+        impl.config.MBEDTLS_PRIVATE(dtls_srtp_profile_list_len) = 2;
+        KLOG("crypto", "DTLS use_srtp: oferuje 0x0008 (AEAD_AES_256_GCM) pierwszy");
+    } else {
+        result = mbedtls_ssl_conf_dtls_srtp_protection_profiles(&impl.config,
+                                                                 profiles_old);
+    }
 #endif
     if (result == 0) {
         result = mbedtls_ssl_conf_own_cert(&impl.config, &impl.certificate, &impl.pk);
@@ -419,7 +469,7 @@ std::size_t kmi_length(std::uint16_t profile) {
         case 0x0001: case 0x0002: return 2 * 16 + 2 * 14;  // AES128_CM_HMAC_SHA1
         case 0x0003: case 0x0004: return 2 * 32 + 2 * 14;  // AES256_CM_HMAC_SHA1
         case 0x0005: return 2 * 16 + 2 * 12;              // AEAD_AES_128_GCM
-        case 0x0006: return 2 * 32 + 2 * 12;              // AEAD_AES_256_GCM
+        case 0x0006: case 0x0008: return 2 * 32 + 2 * 12;  // AEAD_AES_256_GCM
         default: return 0;
     }
 }
@@ -433,6 +483,11 @@ bool DtlsClient::export_extractor(std::size_t length, std::vector<std::uint8_t>&
     }
     if (length == 0 || length > 255) { error = "Zla dlugosc KMI"; return false; }
     out.assign(length, 0);
+    if (impl_->have_callback_master && !impl_->have_master_secret) {
+        impl_->master_secret = impl_->callback_master;
+        impl_->have_master_secret = true;
+        KLOG("crypto", "DTLS exporter: master secret z callbacku mbedTLS");
+    }
     if (!impl_->have_master_secret) {
         mbedtls_ssl_session session{};
         mbedtls_ssl_session_init(&session);
@@ -453,6 +508,16 @@ bool DtlsClient::export_extractor(std::size_t length, std::vector<std::uint8_t>&
     const bool ok = tls12_prf_sha256(
         std::span<const std::uint8_t>(impl_->master_secret.data(), 48),
         "EXTRACTOR-dtls_srtp", seed, out.data(), out.size());
+    // Kontrola: to samo wyliczenie API mbedTLS (tak robi dzialajacy C11).
+    std::vector<std::uint8_t> reference(out.size(), 0);
+    const int prf_result = mbedtls_ssl_tls_prf(
+        MBEDTLS_SSL_TLS_PRF_SHA256, impl_->master_secret.data(), 48,
+        "EXTRACTOR-dtls_srtp", seed.data(), seed.size(),
+        reference.data(), reference.size());
+    if (prf_result != 0 || reference != out) {
+        KLOG("crypto", "UWAGA: wlasny PRF rozni sie od mbedtls_ssl_tls_prf (result="
+             << prf_result << ")");
+    }
     // Tylko odciski — surowy material kluczowy nie trafia do logow.
     if (ok) {
         std::array<std::uint8_t, 32> digest{};

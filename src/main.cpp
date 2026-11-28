@@ -24,6 +24,11 @@
 #include "session/config.h"
 #include "session/handoff.h"
 
+extern "C" {
+#include <mbedtls/md.h>
+#include <mbedtls/ssl.h>
+}
+
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -36,6 +41,7 @@
 #include <sstream>
 #include <iostream>
 #include <iterator>
+#include <ranges>
 #include <random>
 #include <string>
 #include <thread>
@@ -1049,6 +1055,60 @@ int audio_probe(const char* dump_path, const char* kmi_path,
         packets.push_back(std::move(packet));
     }
     std::cout << "audio-probe: " << packets.size() << " pakietow, KMI " << kmi.size() << " B\n";
+    {
+        std::ifstream key_log("kobuz_debug/dtls_keys.txt");
+        std::ifstream random_file("kobuz_debug/dtls_randoms.bin", std::ios::binary);
+        if (key_log && random_file) {
+            std::string line;
+            std::getline(key_log, line);
+            std::istringstream fields(line);
+            std::string tag, client_hex, master_hex;
+            fields >> tag >> client_hex >> master_hex;
+            const auto master = kobuz::bytes::from_hex(master_hex);
+            const std::string randoms((std::istreambuf_iterator<char>(random_file)),
+                                      std::istreambuf_iterator<char>());
+            if (master && master->size() == 48 && randoms.size() >= 64) {
+                std::vector<std::uint8_t> reference(kmi.size(), 0);
+                const int result = mbedtls_ssl_tls_prf(
+                    MBEDTLS_SSL_TLS_PRF_SHA256, master->data(), 48,
+                    "EXTRACTOR-dtls_srtp",
+                    reinterpret_cast<const unsigned char*>(randoms.data()), 64,
+                    reference.data(), reference.size());
+                // Nasz PRF (ten sam co w eksporterze) — porownanie z API mbedTLS.
+                std::vector<std::uint8_t> own(kmi.size(), 0);
+                std::vector<std::uint8_t> label_seed;
+                label_seed.insert(label_seed.end(), {'E','X','T','R','A','C','T','O','R','-','d','t','l','s','_','s','r','t','p'});
+                label_seed.insert(label_seed.end(), randoms.begin(), randoms.begin() + 64);
+                mbedtls_md_context_t md{};
+                mbedtls_md_init(&md);
+                mbedtls_md_setup(&md, mbedtls_md_info_from_type(MBEDTLS_MD_SHA256), 1);
+                mbedtls_md_hmac_starts(&md, master->data(), master->size());
+                mbedtls_md_hmac_update(&md, label_seed.data(), label_seed.size());
+                std::array<unsigned char, 32> a{};
+                mbedtls_md_hmac_finish(&md, a.data());
+                std::size_t made = 0;
+                while (made < own.size()) {
+                    mbedtls_md_hmac_starts(&md, master->data(), master->size());
+                    mbedtls_md_hmac_update(&md, a.data(), a.size());
+                    mbedtls_md_hmac_update(&md, label_seed.data(), label_seed.size());
+                    std::array<unsigned char, 32> block{};
+                    mbedtls_md_hmac_finish(&md, block.data());
+                    const auto n = std::min<std::size_t>(block.size(), own.size() - made);
+                    std::copy_n(block.begin(), n, own.begin() + made);
+                    made += n;
+                    if (made < own.size()) {
+                        mbedtls_md_hmac_starts(&md, master->data(), master->size());
+                        mbedtls_md_hmac_update(&md, a.data(), a.size());
+                        mbedtls_md_hmac_finish(&md, a.data());
+                    }
+                }
+                mbedtls_md_free(&md);
+                std::cout << "PRF wlasny vs mbedTLS: " << (own == reference ? "ZGODNE" : "ROZNI SIĘ")
+                          << " mbed=" << kobuz::bytes::to_hex(reference).substr(0, 16)
+                          << " wlasny=" << kobuz::bytes::to_hex(own).substr(0, 16) << '\n';
+            }
+        }
+    }
     if (!packets.empty()) {
         const auto& first = packets.front();
         std::cout << "pierwszy: pt=" << (first[1] & 0x7f)
@@ -1214,6 +1274,115 @@ int audio_probe(const char* dump_path, const char* kmi_path,
                                  << " salt=" << salt_offset << '\n';
         }
     }
+    {
+        std::vector<std::uint8_t> announce_for_slice;
+        {
+            std::ifstream file("kobuz_debug/announce_material.bin", std::ios::binary);
+            announce_for_slice.assign(std::istreambuf_iterator<char>(file),
+                                      std::istreambuf_iterator<char>());
+        }
+        std::vector<const std::vector<std::uint8_t>*> sources{&kmi, &kmi_gcm};
+        if (announce_for_slice.size() == 44) sources.push_back(&announce_for_slice);
+        bool found = false;
+        for (const auto* source : sources) {
+            if (source->size() < 44 || found) continue;
+            for (std::size_t key_off = 0; key_off + 32 <= source->size() && !found; ++key_off) {
+                for (std::size_t salt_off = 0; salt_off + 12 <= source->size() && !found; ++salt_off) {
+                    std::vector<std::uint8_t> arranged(88);
+                    std::copy_n(source->begin() + key_off, 32, arranged.begin());
+                    std::copy_n(source->begin() + key_off, 32, arranged.begin() + 32);
+                    std::copy_n(source->begin() + salt_off, 12, arranged.begin() + 64);
+                    std::copy_n(source->begin() + salt_off, 12, arranged.begin() + 76);
+                    kobuz::media::AudioSrtpReceiver receiver;
+                    std::string ignored;
+                    if (!receiver.set_material(arranged, 0x0006, true, ignored)) continue;
+                    bool all = true;
+                    for (const auto& packet : packets) {
+                        auto plain = receiver.unprotect(packet, false);
+                        if (!plain || plain->size() <= 12 ||
+                            ((*plain)[12] != 0x6f && (*plain)[12] != 0xef)) {
+                            all = false;
+                            break;
+                        }
+                    }
+                    if (!all) continue;
+                    std::uint64_t ok = 0;
+                    receiver.set_initial_roc(0);
+                    for (const auto& packet : packets) {
+                        if (receiver.unprotect(packet)) ++ok;
+                    }
+                    if (ok == packets.size()) {
+                        std::cout << "SLICE-HIT src=" << source->size()
+                                  << " key=" << key_off << " salt=" << salt_off
+                                  << " ok=" << ok << "/" << packets.size() << '\n';
+                        found = true;
+                    }
+                }
+            }
+        }
+    }
+    {
+        kobuz::media::AudioSrtpReceiver receiver;
+        std::string ignored;
+        if (receiver.set_material(kmi_gcm.empty() ? kmi : kmi_gcm, 0x0006, true, ignored)) {
+            for (std::uint32_t ssrc = 0; ssrc <= 0xffff; ++ssrc) {
+                bool all = true;
+                for (const auto& packet : packets) {
+                    auto copy = packet;
+                    copy[8] = static_cast<std::uint8_t>(ssrc >> 24);
+                    copy[9] = static_cast<std::uint8_t>(ssrc >> 16);
+                    copy[10] = static_cast<std::uint8_t>(ssrc >> 8);
+                    copy[11] = static_cast<std::uint8_t>(ssrc);
+                    auto plain = receiver.unprotect(copy, false);
+                    if (!plain || plain->size() <= 12 ||
+                        ((*plain)[12] != 0x6f && (*plain)[12] != 0xef)) {
+                        all = false;
+                        break;
+                    }
+                }
+                if (all) {
+                    std::cout << "GCM-SSRC-HIT ssrc=" << ssrc << '\n';
+                    break;
+                }
+            }
+        }
+    }
+    for (std::size_t key_off = 0; key_off + 16 <= (kmi.size() > kmi_gcm.size() ? kmi.size() : kmi_gcm.size()); ++key_off) {
+        for (std::size_t salt_off = 0; salt_off + 14 <= (kmi.size() > kmi_gcm.size() ? kmi.size() : kmi_gcm.size()); ++salt_off) {
+            for (auto tag : {std::size_t{10}, std::size_t{4}}) {
+                std::vector<std::uint8_t> arranged(60);
+                std::copy_n(kmi.begin() + key_off, 16, arranged.begin());
+                std::copy_n(kmi.begin() + key_off, 16, arranged.begin() + 16);
+                std::copy_n(kmi.begin() + salt_off, 14, arranged.begin() + 32);
+                std::copy_n(kmi.begin() + salt_off, 14, arranged.begin() + 46);
+                kobuz::media::AudioSrtpReceiver receiver;
+                std::string ignored;
+                if (!receiver.set_material(arranged, 0x0001, true, ignored, tag)) continue;
+                std::uint64_t ok = 0;
+                for (const auto& packet : packets) {
+                    if (receiver.unprotect(packet)) ++ok;
+                }
+                if (ok == packets.size()) {
+                    std::cout << "CM-SLICE-HIT key=" << key_off << " salt=" << salt_off
+                              << " tag=" << tag << '\n';
+                }
+            }
+        }
+    }
+    for (std::uint32_t roc = 0; roc <= 4; ++roc) {
+        kobuz::media::AudioSrtpReceiver receiver;
+        std::string ignored;
+        if (!receiver.set_material(kmi_gcm.empty() ? kmi : kmi_gcm, 0x0006, true, ignored)) continue;
+        receiver.set_initial_roc(roc);
+        std::uint64_t ok = 0;
+        for (const auto& packet : packets) {
+            if (receiver.unprotect(packet)) ++ok;
+        }
+        if (ok != 0) {
+            std::cout << "GCM-ROC-HIT roc=" << roc << " ok=" << ok << "/"
+                      << packets.size() << '\n';
+        }
+    }
     for (std::uint8_t key_label = 0; key_label < 8; ++key_label) {
         for (std::uint8_t salt_label = 0; salt_label < 8; ++salt_label) {
             std::vector<std::uint8_t> rearranged(60, 0);
@@ -1330,6 +1499,23 @@ int audio_probe(const char* dump_path, const char* kmi_path,
                 if (announce.unprotect(packet)) ++ok;
             }
             std::cout << "ANNOUNCE/GCM8 ok=" << ok << "/" << packets.size() << '\n';
+        }
+        // Ten sam material jako pelny AEAD_AES_256_GCM (tag 16 B).
+        std::vector<std::uint8_t> announce_kmi(88);
+        std::copy_n(material_bytes.begin(), 32, announce_kmi.begin());
+        std::copy_n(material_bytes.begin(), 32, announce_kmi.begin() + 32);
+        std::copy_n(material_bytes.begin() + 32, 12, announce_kmi.begin() + 64);
+        std::copy_n(material_bytes.begin() + 32, 12, announce_kmi.begin() + 76);
+        for (bool active : {true, false}) {
+            kobuz::media::AudioSrtpReceiver receiver;
+            std::string ignored;
+            if (!receiver.set_material(announce_kmi, 0x0006, active, ignored)) continue;
+            std::uint64_t ok = 0;
+            for (const auto& packet : packets) {
+                if (receiver.unprotect(packet)) ++ok;
+            }
+            std::cout << "ANNOUNCE/GCM16" << (active ? " server" : " client")
+                      << " ok=" << ok << "/" << packets.size() << '\n';
         }
     }
     return 0;
