@@ -42,6 +42,17 @@ public:
     // Zapis kluczy w formacie SSLKEYLOGFILE dla tshark ( tylko debug ).
     void set_keylog(std::string_view path);
 
+    // RFC 5705/5764 EXTRACTOR-dtls_srtp — KMI dla audio z bundle'u.
+    // Dlugosc zalezy od wynegocjowanego profilu (60 B dla 0x0001,
+    // 88 B dla AEAD_AES_256_GCM). Zwraca takze profil.
+    bool export_dtls_srtp(std::vector<std::uint8_t>& out, std::uint16_t& profile,
+                          std::string& error) const;
+
+    // Eksporter o dowolnej dlugosci — serwer moze uzywac AEAD_AES_256_GCM
+    // (88 B KMI) niezaleznie od profilu zgloszonego w use_srtp.
+    bool export_extractor(std::size_t length, std::vector<std::uint8_t>& out,
+                          std::string& error) const;
+
     // Dane aplikacji (SCTP nad DTLS).
     bool write_app(std::span<const std::uint8_t> data, std::string& error);
     std::optional<std::vector<std::uint8_t>> read_app(std::string& error);

@@ -9,7 +9,8 @@
 | 2026-11-27 | M3b bramka PLAY (ICE/DTLS/SCTP) | ✅ | **PLAY 200, SCTP UP (8 kanałów), 7148/7148 pakietów SRTP, 598 AU, 0 odrzuconych** (bieg `captures/auto_kobuz_fixed2`) |
 | 2026-11-27 | M3c dekod + prezentacja | ✅ | `tests/n3350_h264_bench`: **wszystkie 3 backendy widziane organoleptycznie**, 598 klatek @60 fps; D3D11VA 0,392 ms CPU/klatkę vs DXVA2 1,202 vs SW 5,957 (`docs/RENDER_BENCHMARK.md`) |
 | 2026-11-27 | M3d renderer w kliencie | ✅ | `kobuz --play` — **gr widziana na żywo w oknie kobuza**: PLAY 200, SCTP UP, 594 AU, 7106/7106 uwierzytelnionych, rc=0 (`captures/auto_kobuz_play`) |
-| — | M4 audio RED/Opus/WASAPI | — | kanały SCTP działają, audio nie odtwarzane |
+| 2026-11-28 | M4 audio RED/Opus/WASAPI | 🔄 częściowo | Eksporter DTLS-SRTP, RED/Opus i WASAPI z 10 ms pumpą gotowe; **SRTP audio z live sesji nie uwierzytelnia się** — trwają porównania z klientem Rust (szczegóły w `PROTOCOL_FINDINGS.md`) |
+| 2026-11-28 | Overlay Ctrl+G | ✅ (kod) | F13 zamiast jiggle, pauza inputu, zegar od pierwszej klatki, `--free-tier`, RESUME/EXIT; 63574/63574 pakietów, 0 odrzuconych (`captures/auto_kobuz_overlay`) |
 | 2026-11-27 | M5a anti-AFK + enkoder | ✅ | Port z `N3350Now`: golden testy myszy/klawisza/keepalive zielone; SID 6 (mysz, unordered PPID 53) / SID 0 (klawisze, przyciski, keepalive); jiggle/klikanie działają — **ale to nie jest dowód**, bo anti-AFK/makro działało też w poprzednich projektach |
 | 2026-11-28 | M5b live input (Raw Input) | ✅ (transport) | `RegisterRawInputDevices` + `WM_INPUT`, fokus, mapowanie scancodów; koalescencja 16 ms + PR-SCTP TTL 300 ms: **22861 zdarzeń, 43822/43822 pakietów, 0 odrzuconych, brak close_notify**. Reakcja gry do potwierdzenia organoleptycznie |
 | 2026-11-27 | SRTP rollover | ✅ | Poprawka `extended = ROC<<16\|seq`. Bieg z inputem: **229237/229237 pakietów uwierzytelnionych, 0 odrzuconych**, ~19625 AU — zawijanie 65536 przechodzi poprawnie |

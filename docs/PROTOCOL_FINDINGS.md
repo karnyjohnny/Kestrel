@@ -663,3 +663,81 @@ mbedTLS pakuje kilka rekordów (np. CCS i Finished) do jednego datagramu.
 Brak osobnej linii `type=20` w logu **nie oznacza**, że CCS nie został
 wysłany — potwierdza to numer sekwencji `epoch=1 seq=2` na pierwszym
 `application_data`. Ten trop jest zamknięty.
+
+## 10p. Audio — klucze z DTLS, nie z handoffu (2026-11-28)
+
+Handoff JSON (`srtpAesKeyHex`/`srtpSaltHex`) opisuje **wideo Mjolnir**
+(AEAD_AES_256_GCM_8, tag 8 B). Audio w bundle'u to osobna domena SRTP:
+klucze pochodzą z eksportera **RFC 5705 / RFC 5764** (`EXTRACTOR-dtls_srtp`)
+z `master_secret` sesji DTLS i randomów ClientHello/ServerHello.
+
+- Nasz klient negocjuje profil DTLS-SRTP **0x0001** (`SRTP_AES128_CM_HMAC_SHA1_80`),
+  co potwierdza `kobuz_debug/dtls.log: SRTP profile=0x0001` i cipher
+  `TLS-ECDHE-ECDSA-WITH-AES-128-GCM-SHA256` (PRF SHA-256). Rust/str0m w
+  `captures/auto_rust3/rust_probe.log` negocjuje `SRTP_AEAD_AES_256_GCM`.
+- KMI dla 0x0001 ma **60 B**: `[client_key(16) | server_key(16) |
+  client_salt(14) | server_salt(14)]`. Odbiór (server→client) bierze
+  `KMI[16..32]` i `KMI[46..60]` (klient jest DTLS active).
+- Sesyjne klucze SRTP: RFC 3711 KDF z labelami 0x00 (szyfr), 0x01 (HMAC),
+  0x02 (salt). Uwierzytelnianie: HMAC-SHA1 nad `RTP || ROC`, tag 10 B.
+- RED (RFC 2198): PT 63 otacza Opus PT 111. Nagłówek bloku redundantnego
+  to 4 B (`0x80|111`, 14-bit offset, 10-bit długość), pierwotny to 1 B.
+  Luki w sekwencji uzupełniamy **ostatnimi** blokami redundantnymi
+  (najbliższymi w czasie), potem pierwotny — wzorzec z `nvst.rs:6629-6688`.
+
+**Pułapka opóźnienia:** 200 ms nie bierze się z WASAPI samego w sobie,
+lecz z wołania `render()` tylko przy przyjściu pakietu Opus. Wtedy
+`GetCurrentPadding()==0`, rośnie licznik underrunów i adaptacyjny pre-roll
+idzie do sufitu 200 ms. Wzorzec z Rusta: pompa co **10 ms** niezależnie od
+pakietów, start od 80 ms, floor 60 ms, krok 5 ms, stabilizacja 20 s.
+W implementacji C++ (`src/media/audio_player.cpp`) jest dokładnie tak,
+bez `Stop()+Reset()` przy underrunie.
+
+### Weryfikacja eksportera (2026-11-28)
+
+`python tools/check_audio_kmi.py` przelicza TLS 1.2 PRF (P_SHA256) z
+`kobuz_debug/dtls_keys.txt` i `dtls_randoms.bin` i porównuje z KMI
+zapisanym przez klienta. Wynik: bajt w bajt zgodny, odcisk
+`SHA-256(KMI)=1461d606df46039f` identyczny z logiem `kobuz_debug/crypto.log`.
+Eksporter jest więc wykluczony jako źródło błędu dekrypcji audio.
+
+## Pułapka: lambdy przechowujące referencje do zmiennych z bloku `if` (2026-11-28)
+
+`pump_tick`, `drain_bundle` i `keepalive_tick` to `std::function` zdefiniowane
+**przed** blokiem `if (remote_password_attr && ...)`, ale przypisywane wewnątrz
+niego. Każda zmienna z tego bloku przechwycona przez `[&]` staje się po wyjściu
+z bloku **wisącą referencją**. Objawy: losowy `0xC0000005` po kilku sekundach
+strumienia, w miejscach niezwiązanych z audio (`parse_binding_success`,
+`AudioRx::push`) — w rzeczywistości wywoływany był zniszczony obiekt lambda.
+
+Ofiary znalezione i przeniesione poza blok: `rng` (był już opisany w komentarzu),
+`route_bundle`, `matches`, `recent_video_ids`, `recent_bundle_ids`. Zmienne
+przechwytywane **wartością** (`video_creds`, `bundle_creds`, `tie_breaker`,
+`fresh_transaction`) są bezpieczne.
+
+Zasada: jeśli lambda trafia do `std::function` żyjącej dłużej niż blok,
+wszystko, co przejmuje przez referencję, musi być zadeklarowane poza blokiem.
+
+### Stan audio na 2026-11-28 (szczery)
+
+Zaimplementowano: eksporter RFC 5705, AES-128 CM/HMAC-SHA1_80, RED/Opus,
+WASAPI z pompa 10 ms. **Dekrypcja audio z live sesji nadal nie działa** —
+wszystkie probowane warianty klucza odrzucaja tag SRTP.
+
+Co jest zweryfikowane:
+- PRF eksportera: `tools/check_audio_kmi.py` odtwarza KMI bajt w bajt;
+  randomy z kapituli/serwera zweryfikowane z keylogiem i `dtls.log`
+  (`tools/check_server_random.py`).
+- KDF i IV AES-CM: `audio_srtp_selftest()` przechodzi wektory RFC 3711 B.2/B.3.
+- Poprawiony blad IV: RFC 3711 uzywa `IV=(salt<<16)^(SSRC<<64)^(i<<16)`,
+  czyli SSRC na bajtach 4..7, ROC 8..11, SEQ 12..13 (poczatkowo bylo o 2 B
+  przesunięte).
+- RTP audio istnieje i ma sensowna strukture: PT 63, SSRC 1 w naglowku,
+  znacznik czasu +240 co 5 ms.
+
+Co nie jest wyjasnione: serwer najwyrazniej uzywa innego materialu kluczowego
+niz KMI z naszej sesji DTLS (probowane: obie polowki, 60/88/56 B, CM/GCM,
+tag 4/8/10/16, MKI 0..16, Klucz z ANNOUNCE, roznate etykiety KDF, brute-force
+SSRC 16-bit). Kolejny krok to porownanie KMI z dzialajacego klienta Rusta
+(str0m/dimpl) dla tej samej sesji — w kodzie Rusta logowany jest tylko profil,
+wiec trzeba dodać log odcisku `km_bytes`.

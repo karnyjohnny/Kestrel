@@ -129,8 +129,15 @@ std::optional<StunResponse> parse_binding_success(std::span<const std::uint8_t> 
         error = "to nie jest STUN Binding Success";
         return std::nullopt;
     }
+    // Obserwowany sporadyczny crash (0xc0000005) w tej funkcji przy
+    // pustym wskazniku transaction_id — zamiast padac, odrzucamy pakiet.
+    const std::uint8_t* transaction = transaction_id.data();
+    if (transaction == nullptr || datagram.data() == nullptr) {
+        error = "STUN: pusty bufor transakcji";
+        return std::nullopt;
+    }
     if (read_u32(datagram.data() + 4) != kMagicCookie ||
-        !std::equal(transaction_id.begin(), transaction_id.end(), datagram.begin() + 8)) {
+        !std::equal(transaction, transaction + transaction_id.size(), datagram.begin() + 8)) {
         error = "STUN: zla transakcja";
         return std::nullopt;
     }

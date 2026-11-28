@@ -8,6 +8,9 @@
 #include "control/sdp.h"
 #include "input/nvst_input.h"
 #include "input/raw_input_win.h"
+#include "media/audio_player.h"
+#include "media/audio_rx.h"
+#include "media/audio_srtp.h"
 #include "media/d3d11_player.h"
 #include "media/h264_decoder.h"
 #include "media/srtp.h"
@@ -26,6 +29,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <deque>
 #include <fstream>
 #include <functional>
@@ -230,11 +234,21 @@ int stream_session(const char* handoff_path, int seconds, const char* out_path,
 
     // 1. Material SRTP: klucz idzie w ANNOUNCE, salt = 8*00 || keyId.
     const auto material = kobuz::media::generate_material();
+    {
+        std::ofstream material_file("kobuz_debug/announce_material.bin", std::ios::binary);
+        if (material_file) {
+            material_file.write(reinterpret_cast<const char*>(material.master_key.data()), 32);
+            material_file.write(reinterpret_cast<const char*>(material.master_salt.data()), 12);
+        }
+    }
     const std::string key_hex = kobuz::media::material_to_key_hex(material);
     if (std::all_of(key_hex.begin(), key_hex.end(), [](char c) { return c == '0'; })) {
         std::cerr << "Nie udalo sie wygenerowac klucza SRTP\n";
         return 2;
     }
+    kobuz::media::AudioPlayer audio_player;
+    kobuz::media::AudioRx audio_rx;
+    bool audio_ready = false;
     std::unique_ptr<kobuz::media::D3D11Player> player;
     if (with_player) {
         player = std::make_unique<kobuz::media::D3D11Player>();
@@ -390,6 +404,21 @@ int stream_session(const char* handoff_path, int seconds, const char* out_path,
     // fresh_transaction, ktora ma do niego referencje. Use-after-free
     // objawial sie crashem 0xC0000005 przy pierwszym keepalive po handshake.
     std::mt19937 rng(std::random_device{}());
+    // To samo zastrzezenie co dla rng: pump_tick/drain_bundle zyja dluzniej
+    // niz blok if ponizej, wiec route_bundle MUSI byc zdefiniowany poza nim.
+    std::function<void(const std::vector<std::uint8_t>&)> route_bundle =
+        [](const std::vector<std::uint8_t>&) {};
+    // Te deque sa uzywane przez pump_tick/drain_bundle po wyjsciu z bloku if.
+    std::deque<std::array<std::uint8_t, 12>> recent_video_ids;
+    std::deque<std::array<std::uint8_t, 12>> recent_bundle_ids;
+    auto matches = [](const std::deque<std::array<std::uint8_t, 12>>& ids,
+                      const std::vector<std::uint8_t>& data) {
+        for (const auto& id : ids) {
+            std::string ignored;
+            if (kobuz::net::parse_binding_success(data, id, ignored)) return true;
+        }
+        return false;
+    };
     if (remote_password_attr && (remote_ufrag_attr || remote_ufrag_v1)) {
         // C11 z PLAY 200: V1 ma pierwszenstwo przed V2 przy tworzeniu
         // bundle username (kn_rtsp.c:933-958), a wideo dostaje wprost
@@ -426,15 +455,12 @@ int stream_session(const char* handoff_path, int seconds, const char* out_path,
         };
         // Odpowiedz STUN potrafi przyjsc 30-50 ms po zadaniu, wiec ID z
         // biezacego 20 ms tyku to za malo - trzymamy ostatnie ~6 s (300 ID).
-        std::deque<std::array<std::uint8_t, 12>> recent_video_ids;
-        std::deque<std::array<std::uint8_t, 12>> recent_bundle_ids;
-        auto matches = [](const std::deque<std::array<std::uint8_t, 12>>& ids,
-                          const std::vector<std::uint8_t>& data) {
-            for (const auto& id : ids) {
-                std::string ignored;
-                if (kobuz::net::parse_binding_success(data, id, ignored)) return true;
+        // RTP audio (v=2) wspoldzieli port z DTLS/STUN. Wysylamy go do
+        // demuxu tylko wtedy, gdy DTLS juz wyprowadzil klucze SRTP.
+        route_bundle = [&](const std::vector<std::uint8_t>& bytes) {
+            if (audio_ready && !bytes.empty() && (bytes[0] >> 6) == 2) {
+                audio_rx.push(bytes);
             }
-            return false;
         };
         // Wzorzec z captures/probe_handshake.pcapng (zmierzony timeline):
         //   t=0.445 NatOnly, t=0.467 IceCheck (prio 6efffeff, losowy tie),
@@ -488,6 +514,8 @@ int stream_session(const char* handoff_path, int seconds, const char* out_path,
                              << std::hex << static_cast<unsigned>(bytes[0]) << static_cast<unsigned>(bytes[1])
                              << std::dec << " len=" << bytes.size());
                         if (matches(recent_bundle_ids, bytes)) ++bundle_ok;
+                    } else {
+                        route_bundle(bytes);
                     }
                 }
             }
@@ -512,6 +540,8 @@ int stream_session(const char* handoff_path, int seconds, const char* out_path,
                 const auto& bytes = datagram->bytes;
                 if (!bytes.empty() && bytes[0] >= 20 && bytes[0] <= 63) {
                     dtls.inject_datagram(bytes);
+                } else {
+                    route_bundle(bytes);
                 }
             }
         };
@@ -558,6 +588,40 @@ int stream_session(const char* handoff_path, int seconds, const char* out_path,
     }
     std::cout << "DTLS 1.2 handshake OK\n";
     KLOG("crypto", "DTLS handshake OK");
+
+    // Audio w bundle'u kluczuje sie eksporterem DTLS-SRTP (RFC 5705),
+    // nie kluczem z handoffu (ten jest tylko do wideo Mjolnir).
+    std::vector<std::uint8_t> kmi;
+    std::uint16_t dtls_profile = 0;
+    if (!dtls.export_dtls_srtp(kmi, dtls_profile, error)) {
+        std::cerr << "DTLS-SRTP exporter: " << error << '\n';
+        return 4;
+    }
+    std::cout << "DTLS-SRTP: KMI " << kmi.size() << " B, profil 0x"
+              << std::hex << dtls_profile << std::dec << '\n';
+    std::vector<std::uint8_t> kmi_gcm;
+    std::string gcm_error;
+    if (!dtls.export_extractor(88, kmi_gcm, gcm_error)) {
+        std::cerr << "DTLS exporter (88 B): " << gcm_error << '\n';
+        kmi_gcm.clear();
+    }
+    const bool dump_audio = std::getenv("KOBUZ_AUDIO_DUMP") != nullptr;
+    if (dump_audio) {
+        audio_rx.configure_dump_only();
+        audio_ready = true;
+        std::cout << "Audio: tryb dump-only (KOBUZ_AUDIO_DUMP)\n";
+    } else if (!audio_player.open(error)) {
+        std::cerr << "Audio (WASAPI): " << error << " — ciagam bez dzwieku\n";
+    } else if (!audio_rx.configure(kmi, dtls_profile, true, audio_player, error, kmi_gcm)) {
+        std::cerr << "Audio SRTP: " << error << " — ciagam bez dzwieku\n";
+    } else {
+        std::string announce_error;
+        if (!audio_rx.add_announce_material(material, announce_error)) {
+            std::cerr << "Audio SRTP (announce): " << announce_error << '\n';
+        }
+        audio_ready = true;
+        std::cout << "Audio: RED/Opus/WASAPI gotowe\n";
+    }
 
     // 3d. SCTP nad DTLS: 8 kanałów DCEP. Dokumenty (SCTP.md run 16) pokazują,
     // że bez COMM_UP rig odmawia PLAY (400).
@@ -699,6 +763,19 @@ int stream_session(const char* handoff_path, int seconds, const char* out_path,
                       << " rejected=" << video.rejected() << " frames=" << video.frames()
                       << " live_input=" << g_live_input_events.load()
                       << " (+" << (video.packets() - last_packets) << "/s)\n";
+            if (audio_ready) {
+                const auto audio_rx_stats = audio_rx.stats();
+                const auto audio_stats = audio_player.stats();
+                std::cout << "audio rtp=" << audio_rx_stats.rtp_packets
+                          << " red=" << audio_rx_stats.red_packets
+                          << " opus=" << audio_rx_stats.opus_frames
+                          << " srtp=" << audio_rx_stats.srtp_authenticated
+                          << "/" << audio_rx_stats.srtp_failed
+                          << " decoded=" << audio_stats.frames_decoded
+                          << " preroll=" << audio_stats.preroll_ms << " ms"
+                          << " jitter=" << audio_stats.jitter_target_ms << " ms"
+                          << " underruns=" << audio_stats.underruns << '\n';
+            }
             last_packets = video.packets();
         }
     }
@@ -706,6 +783,16 @@ int stream_session(const char* handoff_path, int seconds, const char* out_path,
     std::cout << "Podsumowanie: " << video.packets() << " pakietow, "
               << video.authenticated() << " uwierzytelnionych, " << video.frames()
               << " access unit, " << video.rejected() << " odrzuconych\n";
+    if (audio_ready) {
+        const auto rx = audio_rx.stats();
+        const auto stats = audio_player.stats();
+        std::cout << "Podsumowanie audio: RTP=" << rx.rtp_packets
+                  << " RED=" << rx.red_packets << " Opus=" << rx.opus_frames
+                  << " SRTP ok=" << rx.srtp_authenticated << " bad=" << rx.srtp_failed
+                  << " dekodowane=" << stats.frames_decoded
+                  << " underruns=" << stats.underruns << '\n';
+    }
+    audio_player.close();
     std::string teardown_error;
     (void)rtsp.teardown(config.rtsps_endpoint, teardown_error);
     return 0;
@@ -928,6 +1015,259 @@ int signal_check(const char* path) {
 
 }  // namespace
 
+// Analiza offline zrzutu z kobuz_debug/: probuje roznych wariantow
+// wyprowadzenia kluczy na tych samych pakietach RTP.
+int audio_probe(const char* dump_path, const char* kmi_path,
+                const char* kmi_gcm_path = nullptr) {
+    std::ifstream kmi_file(kmi_path, std::ios::binary);
+    const std::vector<std::uint8_t> kmi((std::istreambuf_iterator<char>(kmi_file)),
+                                        std::istreambuf_iterator<char>());
+    if (kmi.empty()) {
+        std::cerr << "Brak KMI: " << kmi_path << '\n';
+        return 2;
+    }
+    std::ifstream dump(dump_path, std::ios::binary);
+    std::vector<std::vector<std::uint8_t>> packets;
+    while (dump) {
+        std::uint16_t length = 0;
+        dump.read(reinterpret_cast<char*>(&length), sizeof(length));
+        if (!dump || length == 0) break;
+        std::vector<std::uint8_t> packet(length);
+        dump.read(reinterpret_cast<char*>(packet.data()), length);
+        if (!dump) break;
+        packets.push_back(std::move(packet));
+    }
+    std::cout << "audio-probe: " << packets.size() << " pakietow, KMI " << kmi.size() << " B\n";
+    if (!packets.empty()) {
+        const auto& first = packets.front();
+        std::cout << "pierwszy: pt=" << (first[1] & 0x7f)
+                  << " seq=" << kobuz::bytes::be16(first.data() + 2)
+                  << " ts=" << kobuz::bytes::be32(first.data() + 4)
+                  << " ssrc=" << kobuz::bytes::be32(first.data() + 8)
+                  << " len=" << first.size() << '\n';
+    }
+    std::ifstream gcm_file(kmi_gcm_path ? kmi_gcm_path
+                                         : "kobuz_debug/audio_kmi_gcm.bin",
+                           std::ios::binary);
+    const std::vector<std::uint8_t> kmi_gcm((std::istreambuf_iterator<char>(gcm_file)),
+                                            std::istreambuf_iterator<char>());
+    for (std::size_t i = 0; i < packets.size(); ++i) {
+        const auto& p = packets[i];
+        std::cout << "  #" << i << " pt=" << (p[1] & 0x7f)
+                  << " seq=" << kobuz::bytes::be16(p.data() + 2)
+                  << " ts=" << kobuz::bytes::be32(p.data() + 4)
+                  << " len=" << p.size() << " first=" << std::hex
+                  << static_cast<unsigned>(p[12]) << std::dec << '\n';
+    }
+    struct Variant {
+        const std::vector<std::uint8_t>* kmi;
+        std::uint16_t profile;
+        std::size_t tag;
+        const char* name;
+    };
+    std::vector<Variant> variants;
+    for (auto profile : {0x0001, 0x0002}) {
+        variants.push_back({&kmi, profile, 0, "DTLS/CM"});
+    }
+    std::vector<std::uint8_t> kmi_gcm128;
+    if (kmi.size() >= 56) {
+        kmi_gcm128.assign(kmi.begin(), kmi.begin() + 56);
+    }
+    if (kmi_gcm.size() == 88) {
+        for (auto profile : {0x0005, 0x0006}) {
+            for (auto tag : {std::size_t{16}, std::size_t{8}}) {
+                variants.push_back({&kmi_gcm, profile, tag,
+                                    tag == 16 ? "DTLS/GCM16" : "DTLS/GCM8"});
+            }
+        }
+    }
+    if (kmi_gcm128.size() == 56) {
+        for (auto tag : {std::size_t{16}, std::size_t{8}}) {
+            variants.push_back({&kmi_gcm128, 0x0005, tag,
+                                tag == 16 ? "DTLS/GCM128-16" : "DTLS/GCM128-8"});
+        }
+    }
+    for (const auto& variant : variants) {
+        for (bool active : {true, false}) {
+            kobuz::media::AudioSrtpReceiver receiver;
+            std::string error;
+            if (!receiver.set_material(*variant.kmi, variant.profile, active, error,
+                                       variant.tag)) continue;
+            if (variant.profile == 0x0001 || variant.profile == 0x0002) {
+                for (std::uint32_t ssrc = 0; ssrc < 8; ++ssrc) {
+                    for (std::uint32_t roc = 0; roc < 3; ++roc) {
+                        auto probe = packets.front();
+                        probe[8] = static_cast<std::uint8_t>(ssrc >> 24);
+                        probe[9] = static_cast<std::uint8_t>(ssrc >> 16);
+                        probe[10] = static_cast<std::uint8_t>(ssrc >> 8);
+                        probe[11] = static_cast<std::uint8_t>(ssrc);
+                        kobuz::media::AudioSrtpReceiver candidate;
+                        std::string ignored;
+                        if (!candidate.set_material(*variant.kmi, variant.profile,
+                                                    active, ignored, variant.tag)) continue;
+                        candidate.set_initial_roc(roc);
+                        auto plain = candidate.unprotect(probe, false);
+                        if (plain && plain->size() > 12 &&
+                            ((*plain)[12] == 0x6f || (*plain)[12] == 0xef)) {
+                            std::cout << "  TRAFIONO ssrc=" << ssrc << " roc=" << roc
+                                      << " first=" << std::hex
+                                      << static_cast<unsigned>((*plain)[12]) << std::dec << '\n';
+                        }
+                    }
+                }
+            }
+            auto noauth = receiver.unprotect(packets.front(), false);
+            std::uint64_t ok = 0;
+            for (const auto& packet : packets) {
+                if (receiver.unprotect(packet)) ++ok;
+            }
+            std::cout << variant.name << " profil=0x" << std::hex << variant.profile
+                      << std::dec << (active ? " server-half" : " client-half")
+                      << " ok=" << ok << "/" << packets.size();
+            if (noauth && noauth->size() > 13) {
+                std::cout << " plain12=" << std::hex
+                          << static_cast<unsigned>((*noauth)[12]) << std::dec;
+            }
+            std::cout << '\n';
+        }
+    }
+    {
+        kobuz::media::AudioSrtpReceiver receiver;
+        std::string ignored;
+        if (receiver.set_material(kmi, 0x0001, true, ignored)) {
+            for (std::uint32_t ssrc = 0; ssrc <= 0xffff; ++ssrc) {
+                auto first = receiver.probe_first_byte(packets.front(), ssrc, 0);
+                if (!first || (*first != 0xef && *first != 0x6f)) continue;
+                bool all = true;
+                for (const auto& packet : packets) {
+                    auto byte = receiver.probe_first_byte(packet, ssrc, 0);
+                    if (!byte || (*byte != 0xef && *byte != 0x6f)) { all = false; break; }
+                }
+                if (all) std::cout << "IV-SSRC-HIT ssrc=" << ssrc << '\n';
+            }
+        }
+    }
+    for (std::uint8_t key_label = 0; key_label < 8; ++key_label) {
+        for (std::uint8_t salt_label = 0; salt_label < 8; ++salt_label) {
+            std::vector<std::uint8_t> rearranged(60, 0);
+            // Ustawiamy salt tak, zeby derive(label=0x00) dalo to samo co
+            // derive(label=key_label) na oryginalnym salcie.
+            const std::uint8_t key = 16, salt_len = 14;
+            auto master_key = std::vector<std::uint8_t>(kmi.begin() + 16, kmi.begin() + 32);
+            auto master_salt = std::vector<std::uint8_t>(kmi.begin() + 44, kmi.begin() + 58);
+            std::copy(master_key.begin(), master_key.end(), rearranged.begin());
+            std::copy(master_key.begin(), master_key.end(), rearranged.begin() + 16);
+            master_salt[7] ^= key_label;
+            std::copy(master_salt.begin(), master_salt.end(), rearranged.begin() + 32);
+            master_salt[7] ^= key_label ^ salt_label;
+            std::copy(master_salt.begin(), master_salt.end(), rearranged.begin() + 46);
+            kobuz::media::AudioSrtpReceiver receiver;
+            std::string ignored;
+            if (!receiver.set_material(rearranged, 0x0001, true, ignored)) continue;
+            bool valid = true;
+            std::string firsts;
+            for (const auto& packet : packets) {
+                auto plain = receiver.unprotect(packet, false);
+                if (!plain || plain->size() <= 12) { valid = false; break; }
+                const unsigned b = static_cast<unsigned>((*plain)[12]);
+                firsts += ' ' + std::to_string(b);
+                if (b != 0x6f && b != 0xef) valid = false;
+            }
+            if (valid) {
+                std::cout << "KDF-LABELS key=" << static_cast<unsigned>(key_label)
+                          << " salt=" << static_cast<unsigned>(salt_label)
+                          << " firsts:" << firsts << '\n';
+            }
+        }
+    }
+    for (std::size_t key_offset : {std::size_t{0}, std::size_t{16}, std::size_t{30}, std::size_t{44}}) {
+        for (std::size_t salt_offset : {std::size_t{0}, std::size_t{16}, std::size_t{30},
+                                        std::size_t{44}}) {
+            if (key_offset + 16 > kmi.size() || salt_offset + 14 > kmi.size()) continue;
+            std::vector<std::uint8_t> rearranged(60);
+            std::copy_n(kmi.begin() + key_offset, 16, rearranged.begin());
+            std::copy_n(kmi.begin() + key_offset, 16, rearranged.begin() + 16);
+            std::copy_n(kmi.begin() + salt_offset, 14, rearranged.begin() + 32);
+            std::copy_n(kmi.begin() + salt_offset, 14, rearranged.begin() + 46);
+            kobuz::media::AudioSrtpReceiver receiver;
+            std::string ignored;
+            if (!receiver.set_material(rearranged, 0x0001, true, ignored)) continue;
+            std::string firsts;
+            bool valid = true;
+            for (const auto& packet : packets) {
+                auto plain = receiver.unprotect(packet, false);
+                if (!plain || plain->size() <= 12) { valid = false; break; }
+                const unsigned b = static_cast<unsigned>((*plain)[12]);
+                firsts += ' ' + std::to_string(b);
+                if (b != 0x6f && b != 0xef) valid = false;
+            }
+            if (valid) {
+                std::cout << "KMI-LAYOUT key=" << key_offset << " salt=" << salt_offset
+                          << " firsts:" << firsts << '\n';
+            }
+        }
+    }
+    {
+        kobuz::media::AudioSrtpReceiver receiver;
+        std::string ignored;
+        if (receiver.set_material(kmi, 0x0001, true, ignored)) {
+            std::cout << "ssrc=5 first bytes:";
+            for (const auto& packet : packets) {
+                auto copy = packet;
+                copy[8] = 0; copy[9] = 0; copy[10] = 0; copy[11] = 5;
+                auto plain = receiver.unprotect(copy, false);
+                std::cout << ' ' << (plain && plain->size() > 12
+                                         ? std::to_string(static_cast<unsigned>((*plain)[12]))
+                                         : std::string("--"));
+            }
+            std::cout << '\n';
+        }
+    }
+    for (std::uint32_t ssrc = 0; ssrc < 32; ++ssrc) {
+        for (auto profile : {0x0001, 0x0002}) {
+            for (auto tag : {std::size_t{0}, std::size_t{4}, std::size_t{8}, std::size_t{10}}) {
+                for (std::size_t mki = 0; mki <= 16; ++mki) {
+                    kobuz::media::AudioSrtpReceiver receiver;
+                    std::string ignored;
+                    if (!receiver.set_material(kmi, profile, true, ignored, tag, mki)) continue;
+                    std::uint64_t ok = 0;
+                    for (const auto& packet : packets) {
+                        auto copy = packet;
+                        copy[8] = static_cast<std::uint8_t>(ssrc >> 24);
+                        copy[9] = static_cast<std::uint8_t>(ssrc >> 16);
+                        copy[10] = static_cast<std::uint8_t>(ssrc >> 8);
+                        copy[11] = static_cast<std::uint8_t>(ssrc);
+                        if (receiver.unprotect(copy)) ++ok;
+                    }
+                    if (ok != 0) {
+                        std::cout << "SSRC-OVERRIDE ssrc=" << ssrc << " profil=0x"
+                                  << std::hex << profile << std::dec << " tag=" << tag
+                                  << " mki=" << mki << " ok=" << ok << "/"
+                                  << packets.size() << '\n';
+                    }
+                }
+            }
+        }
+    }
+    std::ifstream material_file("kobuz_debug/announce_material.bin", std::ios::binary);
+    std::vector<std::uint8_t> material_bytes((std::istreambuf_iterator<char>(material_file)),
+                                              std::istreambuf_iterator<char>());
+    if (material_bytes.size() == 44) {
+        kobuz::media::SrtpMaterial material{};
+        std::copy_n(material_bytes.begin(), 32, material.master_key.begin());
+        std::copy_n(material_bytes.begin() + 32, 12, material.master_salt.begin());
+        kobuz::media::SrtpReceiver announce;
+        if (announce.set_material(material)) {
+            std::uint64_t ok = 0;
+            for (const auto& packet : packets) {
+                if (announce.unprotect(packet)) ++ok;
+            }
+            std::cout << "ANNOUNCE/GCM8 ok=" << ok << "/" << packets.size() << '\n';
+        }
+    }
+    return 0;
+}
+
 int main(int argc, char** argv) {
     if (argc < 2) {
         help();
@@ -946,6 +1286,13 @@ int main(int argc, char** argv) {
         }
         std::cerr << "selftest: " << failed << " niepowodzen\n";
         return 1;
+    }
+    if (command == "--audio-probe") {
+        if (argc < 4) {
+            std::cerr << "Uzycie: kobuz --audio-probe DUMP.bin KMI.bin [KMI_GCM.bin]\n";
+            return 2;
+        }
+        return audio_probe(argv[2], argv[3], argc >= 5 ? argv[4] : nullptr);
     }
     if (command == "--handoff") {
         if (argc < 3) {

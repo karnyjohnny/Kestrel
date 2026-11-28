@@ -27,7 +27,8 @@ set(KOBUZ_MBEDTLS_USER_CONFIG "${CMAKE_CURRENT_SOURCE_DIR}/src/net/mbedtls_user_
 foreach(target mbedcrypto mbedx509 mbedtls)
   if(TARGET ${target})
     target_compile_definitions(${target} PUBLIC
-      MBEDTLS_USER_CONFIG_FILE=\"${KOBUZ_MBEDTLS_USER_CONFIG}\")
+      MBEDTLS_USER_CONFIG_FILE=\"${KOBUZ_MBEDTLS_USER_CONFIG}\"
+      MBEDTLS_ALLOW_PRIVATE_ACCESS)
   endif()
 endforeach()
 

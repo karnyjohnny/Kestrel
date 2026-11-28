@@ -16,6 +16,7 @@
 #include <mbedtls/md.h>
 #include <mbedtls/pk.h>
 #include <mbedtls/ssl.h>
+#include <mbedtls/sha256.h>
 #include <mbedtls/x509.h>
 #include <mbedtls/x509_crt.h>
 
@@ -46,7 +47,76 @@ struct DtlsClientImpl {
 
     bool initialized = false;
     bool ssl_ready = false;
+    std::uint16_t srtp_profile = 0;
+    // mbedtls_ssl_get_session() jest jednorazowe — cache'ujemy master secret,
+    // zeby moc wyexportowac KMI roznych dlugosci z tej samej sesji.
+    std::array<std::uint8_t, 48> master_secret{};
+    bool have_master_secret = false;
+    std::array<std::uint8_t, 32> client_random{};
+    std::array<std::uint8_t, 32> server_random{};
+    bool have_client_random = false;
+    bool have_server_random = false;
 };
+
+// Wyciąga random z ClientHello/ServerHello w rekordach DTLS. Randomy są
+// potrzebne do eksportera RFC 5705; czytamy je z kabli, nie z prywatnych
+// struktur mbedTLS.
+void capture_hello_randoms(std::span<const std::uint8_t> datagram, DtlsClientImpl& impl) {
+    std::size_t offset = 0;
+    while (offset + 13 <= datagram.size()) {
+        const std::size_t record_len = (static_cast<std::size_t>(datagram[offset + 11]) << 8) |
+                                       datagram[offset + 12];
+        if (record_len == 0 || offset + 13 + record_len > datagram.size()) break;
+        const std::uint8_t* hs = datagram.data() + offset + 13;
+        // Naglowek handshake (12 B) + wersja (2 B) + random (32 B).
+        if (record_len >= 46 && (hs[0] == 1 || hs[0] == 2)) {
+            // DTLS handshake: typ(1) len(3) seq(2) frag_off(3) frag_len(3),
+            // potem wersja(2) i 32 B randomu.
+            const std::uint8_t* random = hs + 12 + 2;
+            auto& target = hs[0] == 1 ? impl.client_random : impl.server_random;
+            auto& have = hs[0] == 1 ? impl.have_client_random : impl.have_server_random;
+            std::copy_n(random, 32, target.begin());
+            have = true;
+        }
+        offset += 13 + record_len;
+    }
+}
+
+// TLS 1.2 PRF (P_SHA256) zgodnie z RFC 5246: PRF(secret,label,seed).
+bool tls12_prf_sha256(std::span<const std::uint8_t> secret, std::string_view label,
+                      std::span<const std::uint8_t> seed, std::uint8_t* out,
+                      std::size_t out_len) {
+    std::vector<std::uint8_t> label_seed;
+    label_seed.insert(label_seed.end(), label.begin(), label.end());
+    label_seed.insert(label_seed.end(), seed.begin(), seed.end());
+    mbedtls_md_context_t context{};
+    mbedtls_md_init(&context);
+    const auto* info = mbedtls_md_info_from_type(MBEDTLS_MD_SHA256);
+    if (info == nullptr || mbedtls_md_setup(&context, info, 1) != 0 ||
+        mbedtls_md_hmac_starts(&context, secret.data(), secret.size()) != 0) {
+        mbedtls_md_free(&context);
+        return false;
+    }
+    std::array<std::uint8_t, 32> a{};
+    mbedtls_md_hmac_update(&context, label_seed.data(), label_seed.size());
+    mbedtls_md_hmac_finish(&context, a.data());
+    std::size_t produced = 0;
+    while (produced < out_len) {
+        mbedtls_md_hmac_starts(&context, secret.data(), secret.size());
+        mbedtls_md_hmac_update(&context, a.data(), a.size());
+        mbedtls_md_hmac_finish(&context, a.data());
+        mbedtls_md_hmac_starts(&context, secret.data(), secret.size());
+        mbedtls_md_hmac_update(&context, a.data(), a.size());
+        mbedtls_md_hmac_update(&context, label_seed.data(), label_seed.size());
+        std::array<std::uint8_t, 32> block{};
+        mbedtls_md_hmac_finish(&context, block.data());
+        const std::size_t count = std::min<std::size_t>(block.size(), out_len - produced);
+        std::copy_n(block.begin(), count, out + produced);
+        produced += count;
+    }
+    mbedtls_md_free(&context);
+    return true;
+}
 
 namespace {
 
@@ -64,6 +134,7 @@ int bio_send(void* context, const unsigned char* data, std::size_t length) {
          << " head=" << bytes::to_hex(std::span<const std::uint8_t>(data, shown)));
     std::string error;
     const auto bytes = std::span<const std::uint8_t>(data, length);
+    capture_hello_randoms(bytes, *impl);
     if (!impl->socket->send_to(impl->peer, bytes, error)) return MBEDTLS_ERR_SSL_WANT_WRITE;
     return static_cast<int>(length);
 }
@@ -303,8 +374,10 @@ bool DtlsClient::handshake(UdpSocket& socket, const sockaddr_in& peer,
             mbedtls_dtls_srtp_info srtp_info{};
             mbedtls_ssl_get_dtls_srtp_negotiation_result(&impl.ssl, &srtp_info);
             char profile_hex[8]{};
+            impl.srtp_profile = static_cast<std::uint16_t>(
+                srtp_info.MBEDTLS_PRIVATE(chosen_dtls_srtp_profile));
             std::snprintf(profile_hex, sizeof(profile_hex), "%04x",
-                          static_cast<unsigned>(srtp_info.private_chosen_dtls_srtp_profile));
+                          static_cast<unsigned>(impl.srtp_profile));
             KLOG("dtls", "SRTP profile=0x" << profile_hex);
 #endif
             return true;
@@ -329,6 +402,7 @@ void DtlsClient::set_keylog(std::string_view path) {
 
 void DtlsClient::inject_datagram(std::span<const std::uint8_t> datagram) {
     if (datagram.empty()) return;
+    capture_hello_randoms(datagram, *impl_);
     // Krotkie rekordy (alert, CCS) logujemy w calosci - pozwala to
     // rozszyfrowac alert kluczem z kobuz_debug/dtls_keys.txt.
     KLOG("dtls", "RECORD RX len=" << datagram.size()
@@ -336,6 +410,84 @@ void DtlsClient::inject_datagram(std::span<const std::uint8_t> datagram) {
                 0, std::min<std::size_t>(datagram.size(), datagram.size() < 128 ? 64 : 16))));
     std::lock_guard<std::mutex> lock(impl_->queue_mutex);
     impl_->rx_queue.emplace_back(datagram.begin(), datagram.end());
+}
+
+// RFC 5764 §4.2: KMI = [client_key | server_key | client_salt | server_salt].
+// Dlugosc zalezy od profilu SRTP (klucz 16/32 B, salt 12/14 B).
+std::size_t kmi_length(std::uint16_t profile) {
+    switch (profile) {
+        case 0x0001: case 0x0002: return 2 * 16 + 2 * 14;  // AES128_CM_HMAC_SHA1
+        case 0x0003: case 0x0004: return 2 * 32 + 2 * 14;  // AES256_CM_HMAC_SHA1
+        case 0x0005: return 2 * 16 + 2 * 12;              // AEAD_AES_128_GCM
+        case 0x0006: return 2 * 32 + 2 * 12;              // AEAD_AES_256_GCM
+        default: return 0;
+    }
+}
+
+bool DtlsClient::export_extractor(std::size_t length, std::vector<std::uint8_t>& out,
+                                  std::string& error) const {
+    if (!connected_ || !impl_->ssl_ready) { error = "DTLS nie polaczony"; return false; }
+    if (!impl_->have_client_random || !impl_->have_server_random) {
+        error = "Brak randomow ClientHello/ServerHello";
+        return false;
+    }
+    if (length == 0 || length > 255) { error = "Zla dlugosc KMI"; return false; }
+    out.assign(length, 0);
+    if (!impl_->have_master_secret) {
+        mbedtls_ssl_session session{};
+        mbedtls_ssl_session_init(&session);
+        const int result = mbedtls_ssl_get_session(&impl_->ssl, &session);
+        if (result != 0) {
+            error = "mbedtls_ssl_get_session: " + mbed_error(result);
+            mbedtls_ssl_session_free(&session);
+            return false;
+        }
+        std::copy(session.master, session.master + 48, impl_->master_secret.begin());
+        impl_->have_master_secret = true;
+        mbedtls_ssl_session_free(&session);
+    }
+    std::vector<std::uint8_t> seed;
+    seed.reserve(64);
+    seed.insert(seed.end(), impl_->client_random.begin(), impl_->client_random.end());
+    seed.insert(seed.end(), impl_->server_random.begin(), impl_->server_random.end());
+    const bool ok = tls12_prf_sha256(
+        std::span<const std::uint8_t>(impl_->master_secret.data(), 48),
+        "EXTRACTOR-dtls_srtp", seed, out.data(), out.size());
+    // Tylko odciski — surowy material kluczowy nie trafia do logow.
+    if (ok) {
+        std::array<std::uint8_t, 32> digest{};
+        mbedtls_sha256(impl_->master_secret.data(), 48, digest.data(), 0);
+        const std::string master_fp = bytes::to_hex(digest).substr(0, 16);
+        mbedtls_sha256(out.data(), out.size(), digest.data(), 0);
+        const std::string kmi_fp = bytes::to_hex(digest).substr(0, 16);
+        KLOG("crypto", "DTLS exporter len=" << length << " master_sha=" << master_fp
+             << " kmi_sha=" << kmi_fp
+             << " client_random=" << bytes::to_hex(impl_->client_random).substr(0, 16)
+             << " server_random=" << bytes::to_hex(impl_->server_random).substr(0, 16));
+        // Lokalny zrzut do analizy offline (katalog kobuz_debug juz trzyma
+        // keylog z master secretem). Nic z tego nie trafia do logow sieci.
+        std::ofstream randoms("kobuz_debug/dtls_randoms.bin", std::ios::binary);
+        if (randoms) {
+            randoms.write(reinterpret_cast<const char*>(impl_->client_random.data()), 32);
+            randoms.write(reinterpret_cast<const char*>(impl_->server_random.data()), 32);
+        }
+        std::ofstream kmi_file(length == 88 ? "kobuz_debug/audio_kmi_gcm.bin"
+                                            : "kobuz_debug/audio_kmi.bin", std::ios::binary);
+        if (kmi_file) {
+            kmi_file.write(reinterpret_cast<const char*>(out.data()),
+                           static_cast<std::streamsize>(out.size()));
+        }
+    }
+    if (!ok) { error = "TLS 1.2 PRF nie udal sie"; return false; }
+    return true;
+}
+
+bool DtlsClient::export_dtls_srtp(std::vector<std::uint8_t>& out, std::uint16_t& profile,
+                                  std::string& error) const {
+    const std::size_t length = kmi_length(impl_->srtp_profile);
+    if (length == 0) { error = "Nieznany profil SRTP"; return false; }
+    profile = impl_->srtp_profile;
+    return export_extractor(length, out, error);
 }
 
 bool DtlsClient::write_app(std::span<const std::uint8_t> data, std::string& error) {

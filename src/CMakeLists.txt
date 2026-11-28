@@ -7,6 +7,9 @@ add_library(kobuz_core STATIC
   control/rtsp.cpp
   media/wire.cpp
   media/srtp.cpp
+  media/audio_srtp.cpp
+  media/audio_player.cpp
+  media/audio_rx.cpp
   media/video_rx.cpp
   media/h264_decoder.cpp
   media/d3d11_player.cpp
@@ -27,7 +30,7 @@ target_link_libraries(kobuz_core PUBLIC
   ffmpeg_avcodec ffmpeg_swresample ffmpeg_avutil
   m atomic mfuuid ole32 strmiids user32
   dxva2 d3d9 d3d11 dxgi d3dcompiler usrsctp
-  bcrypt
+  bcrypt uuid avrt winmm
 )
 target_compile_definitions(kobuz_core PUBLIC _WIN32_WINNT=0x0602)
 
