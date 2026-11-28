@@ -47,9 +47,8 @@ namespace {
 std::atomic<std::uint64_t> g_live_input_events{0};
 bool g_free_tier_clock = false;  // --free-tier: zegar pozostałego czasu w overlayu
 
-// Wątek utrzymujący input: keepalive 0x0200 / 3 s, jiggle 1px / 2 s
-// i symulowane kliknięcie / 5 s. Wzorzec z N3350Now (anti-AFK), działa
-// niezależnie od focusu okna.
+// Wątek utrzymujący input: keepalive 0x0200 / 3 s. Anti-AFK to F13 co 60 s
+// i TYLKO przy otwartym overlayzie — nigdy ruch myszy ani kliknięcie.
 class InputPump {
 public:
     void start(kobuz::net::SctpClient* sctp, void* stream_window) {
@@ -62,6 +61,8 @@ public:
             auto jiggle = steady_clock::now() + seconds(60);
             std::uint16_t modifiers = 0;
             std::int32_t pending_dx = 0, pending_dy = 0;
+            bool was_focused = false;
+            bool was_overlay = false;
             auto next_mouse_flush = steady_clock::now();
             // Koalescencja ruchu myszy: Raw Input potrafi wygenerować >200
             // zdarzeń/s. Wysyłanie każdego osobnym pakietem SCTP zatykało
@@ -87,6 +88,16 @@ public:
                 const auto now = steady_clock::now();
                 // Prawdziwy input: tylko gdy okno strumienia jest na fokusie.
                 const bool focused = window_ != nullptr && GetForegroundWindow() == window_;
+                const bool overlay_now = overlay_.load();
+                // Zmiana fokusu/overlayu: odrzucamy niezflushowaną deltę i
+                // modyfikatory — inaczej po powrocie do okna leci stary, duży
+                // ruch myszy i kursor „skacze".
+                if ((!focused && was_focused) || (overlay_now && !was_overlay)) {
+                    pending_dx = pending_dy = 0;
+                    modifiers = 0;
+                }
+                was_focused = focused;
+                was_overlay = overlay_now;
                 for (const auto& event : raw_.poll(focused)) {
                     // Ctrl+G przełącza overlay i NIE idzie do gry.
                     if (event.kind == kobuz::input::RawEvent::Kind::Key &&
@@ -686,7 +697,7 @@ int stream_session(const char* handoff_path, int seconds, const char* out_path,
     sctp.poll();
     InputPump input_pump;
     input_pump.start(&sctp, player ? player->native_window() : nullptr);
-    std::cout << "Input: aktywacja, Raw Input (live) + anti-AFK (jiggle 2 s, klik 5 s)\n";
+    std::cout << "Input: aktywacja, Raw Input (live), anti-AFK F13 tylko w overlayzie\n";
 
     // 4. Petla odbioru. Zadnego logowania kazdego pakietu.
     const auto start = std::chrono::steady_clock::now();
@@ -1145,6 +1156,51 @@ int audio_probe(const char* dump_path, const char* kmi_path,
                 }
                 if (all) std::cout << "IV-SSRC-HIT ssrc=" << ssrc << '\n';
             }
+        }
+    }
+    if (kmi_gcm.size() == 88) {
+        std::vector<std::uint8_t> cm_from_88(60);
+        std::copy_n(kmi_gcm.begin() + 32, 16, cm_from_88.begin());
+        std::copy_n(kmi_gcm.begin() + 32, 16, cm_from_88.begin() + 16);
+        std::copy_n(kmi_gcm.begin() + 76, 14, cm_from_88.begin() + 32);
+        std::copy_n(kmi_gcm.begin() + 76, 14, cm_from_88.begin() + 46);
+        kobuz::media::AudioSrtpReceiver receiver;
+        std::string ignored;
+        if (receiver.set_material(cm_from_88, 0x0001, true, ignored)) {
+            bool valid = true;
+            for (const auto& packet : packets) {
+                auto plain = receiver.unprotect(packet, false);
+                if (!plain || plain->size() <= 12 ||
+                    ((*plain)[12] != 0x6f && (*plain)[12] != 0xef)) {
+                    valid = false;
+                    break;
+                }
+            }
+            if (valid) std::cout << "CM-FROM-88-HIT\n";
+        }
+    }
+    for (std::size_t key_offset : {std::size_t{0}, std::size_t{16}}) {
+        for (std::size_t salt_offset : {std::size_t{32}, std::size_t{44}}) {
+            if (key_offset + 32 > kmi.size() || salt_offset + 14 > kmi.size()) continue;
+            std::vector<std::uint8_t> rearranged(92);
+            std::copy_n(kmi.begin() + key_offset, 32, rearranged.begin());
+            std::copy_n(kmi.begin() + key_offset, 32, rearranged.begin() + 32);
+            std::copy_n(kmi.begin() + salt_offset, 14, rearranged.begin() + 64);
+            std::copy_n(kmi.begin() + salt_offset, 14, rearranged.begin() + 78);
+            kobuz::media::AudioSrtpReceiver receiver;
+            std::string ignored;
+            if (!receiver.set_material(rearranged, 0x0003, true, ignored)) continue;
+            bool valid = true;
+            for (const auto& packet : packets) {
+                auto plain = receiver.unprotect(packet, false);
+                if (!plain || plain->size() <= 12 ||
+                    ((*plain)[12] != 0x6f && (*plain)[12] != 0xef)) {
+                    valid = false;
+                    break;
+                }
+            }
+            if (valid) std::cout << "AES256-CM-HIT key=" << key_offset
+                                 << " salt=" << salt_offset << '\n';
         }
     }
     for (std::uint8_t key_label = 0; key_label < 8; ++key_label) {

@@ -741,3 +741,18 @@ tag 4/8/10/16, MKI 0..16, Klucz z ANNOUNCE, roznate etykiety KDF, brute-force
 SSRC 16-bit). Kolejny krok to porownanie KMI z dzialajacego klienta Rusta
 (str0m/dimpl) dla tej samej sesji — w kodzie Rusta logowany jest tylko profil,
 wiec trzeba dodać log odcisku `km_bytes`.
+
+### Input: skok kursora przy zmianie fokusu (2026-11-28)
+
+Objaw (z sesji sondy Rusta): wielokrotne ruchy myszy „nie reagowaly", a po
+aktywacji okna kursor skoczyl o kilkaset pixeli. Przyczyna: input byl
+zerowany przez focus gate, ale niezflushowana delta `pending_dx/pending_dy`
+i maska modyfikatorow zostawaly w starym stanie; po powrocie fokusu
+odpalaly naraz. W kliencie C++ dodano wyzerowanie obu przy przejsciu
+focus/off i przy otwarciu overlayu (`InputPump`).
+
+Uwaga: w kliencie Rusta anti-AFK nadal wysyla `mouse_relative(1,0)` co 2 s
+(`stream_probe.rs:1127-1135`), co moze kumulowac sie z prawdziwym ruchem.
+W kobuzie anti-AFK to F13 (VK 0x7C) co 60 s i wylacznie przy overlayzie.
+Stary komunikat startowy „anti-AFK (jiggle 2 s, klik 5 s)" byl nieprawdziwy
+— poprawiony na „anti-AFK F13 tylko w overlayzie".
