@@ -800,3 +800,14 @@ potem deszyfracja (C11 robi to w `knsrtp.c:208-238`).
 
 Po zamianie źródła HMAC na surowe bajty datagramu `kobuz --audio-probe`
 daje **DTLS/CM profil=0x1 server-half ok=8/8** na zrzucie z własnej sesji.
+
+### Bufor jittera: odrzucanie przyszłych ramek (2026-11-28)
+
+W first live audio SRTP działał (12126/12126), ale `decoded` stawało w miejscu,
+a `drop` rósł o ~200/s. Log `submit` pokazał deadline'y ~600 ms w przyszłości:
+RTP znacznik czasu wyprzedzał zegar lokalny, więc kolejka nigdy nie podawała
+pakietów do dekodera i zrzucała najstarsze przy >8 elementach.
+
+Rozwiązanie (jak w C11 `kn_audio`): brak deadline'ów — dekodujemy pakiety na
+bieżąco w kolejce FIFO, a buforowanie czasowe odbywa się na próbkach PCM
+przed WASAPI (bounded ~200 ms). Błędy dekodu i drop są teraz logowane.

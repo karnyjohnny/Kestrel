@@ -162,6 +162,14 @@ struct AudioPlayer::Impl {
             }
             ++stats.frames_decoded;
             av_frame_unref(frame);
+            // Bounded PCM ring (max ~200 ms) — przy dłuższym zatorze
+            // odrzucamy najstarsze próbki zamiast rosnąć bez końca.
+            constexpr std::size_t kMaxPcmFloats = 48000 * 2 * 200 / 1000;
+            if (pcm.size() > kMaxPcmFloats) {
+                pcm.erase(pcm.begin(),
+                          pcm.begin() + static_cast<std::ptrdiff_t>(pcm.size() - kMaxPcmFloats));
+                stats.frames_dropped += 1;
+            }
         }
         if (result != AVERROR(EAGAIN) && result != AVERROR_EOF) ++stats.decode_errors;
     }
@@ -223,11 +231,13 @@ struct AudioPlayer::Impl {
                 std::unique_lock<std::mutex> lock(mutex);
                 cv.wait_for(lock, kPumpTick, [&] { return !running || !encoded.empty(); });
                 if (!running) break;
-                const auto now = std::chrono::steady_clock::now();
-                while (!encoded.empty() && now >= deadline(encoded.front().timestamp)) {
+                // Brak deadline'ów: pakiety przychodza w tmpie ~200/s, dekodujemy
+                // je na biezaco. Bufor czasowy jest po stronie PCM (WASAPI),
+                // dokladnie jak w dzialajacym kliencie C11 (kn_audio).
+                while (!encoded.empty()) {
                     due.push_back(std::move(encoded.front()));
                     encoded.pop_front();
-                    if (due.size() >= 16) break;
+                    if (due.size() >= 64) break;
                 }
             }
             for (const auto& item : due) decode(item);
@@ -267,27 +277,21 @@ void AudioPlayer::submit(std::uint32_t rtp_timestamp, std::vector<std::uint8_t> 
         impl_->base_timestamp = rtp_timestamp;
         impl_->anchor_time = now;
     }
-    if (now > impl_->deadline(rtp_timestamp)) {
-        if (++impl_->late_burst >= 4 && impl_->jitter_target_ms < 200) {
-            impl_->jitter_target_ms = std::min(200, impl_->jitter_target_ms + 20);
-            impl_->late_burst = 0;
-            impl_->stats.jitter_target_ms = impl_->jitter_target_ms;
-            KLOG("audio", "Jitter target " << impl_->jitter_target_ms << " ms");
-        }
-    } else {
-        impl_->late_burst = 0;
+    if (impl_->stats.frames_received <= 5 || impl_->stats.frames_received % 2000 == 0) {
+        KLOG("audio", "submit #" << impl_->stats.frames_received << " ts=" << rtp_timestamp
+             << " deadline_us=" << impl_->deadline(rtp_timestamp).time_since_epoch().count()
+             << " now_us=" << now.time_since_epoch().count()
+             << " jitter=" << impl_->jitter_target_ms
+             << " base=" << impl_->base_timestamp);
     }
+    impl_->stats.jitter_target_ms = impl_->jitter_target_ms;
     const auto position = std::upper_bound(impl_->encoded.begin(), impl_->encoded.end(),
                                            rtp_timestamp,
                                            [&](std::uint32_t value, const EncodedFrame& item) {
                                                return static_cast<std::int32_t>(value - item.timestamp) < 0;
                                            });
     impl_->encoded.insert(position, EncodedFrame{rtp_timestamp, std::move(opus)});
-    while (impl_->encoded.size() > kMaxQueuedFrames ||
-           !impl_->encoded.empty() &&
-           static_cast<std::int32_t>(impl_->encoded.back().timestamp -
-                                     impl_->encoded.front().timestamp) >
-               static_cast<std::int32_t>(kMaxQueuedSpan)) {
+    while (impl_->encoded.size() > 512) {
         impl_->encoded.pop_front();
         ++impl_->stats.frames_dropped;
     }

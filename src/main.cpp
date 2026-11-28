@@ -789,6 +789,8 @@ int stream_session(const char* handoff_path, int seconds, const char* out_path,
                           << " srtp=" << audio_rx_stats.srtp_authenticated
                           << "/" << audio_rx_stats.srtp_failed
                           << " decoded=" << audio_stats.frames_decoded
+                          << " decerr=" << audio_stats.decode_errors
+                          << " drop=" << audio_stats.frames_dropped
                           << " preroll=" << audio_stats.preroll_ms << " ms"
                           << " jitter=" << audio_stats.jitter_target_ms << " ms"
                           << " underruns=" << audio_stats.underruns << '\n';
@@ -807,6 +809,8 @@ int stream_session(const char* handoff_path, int seconds, const char* out_path,
                   << " RED=" << rx.red_packets << " Opus=" << rx.opus_frames
                   << " SRTP ok=" << rx.srtp_authenticated << " bad=" << rx.srtp_failed
                   << " dekodowane=" << stats.frames_decoded
+                  << " decerr=" << stats.decode_errors
+                  << " drop=" << stats.frames_dropped
                   << " underruns=" << stats.underruns << '\n';
     }
     audio_player.close();
