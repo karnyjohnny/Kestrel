@@ -15,6 +15,7 @@ import csv
 import ctypes
 import datetime as dt
 import os
+import re
 import subprocess
 import time
 from ctypes import wintypes
@@ -53,15 +54,38 @@ def parse_clock(text: str) -> float:
 
 
 def parse_mem(text: str) -> float:
-    """'1,234 K' -> MB."""
+    """'1 234 K' / '1 234 K' / 'N/A' -> MB."""
+    digits = re.sub(r"\D", "", text or "")
+    return round(int(digits) / 1024, 1) if digits else 0.0
+
+
+def process_cpu_s(pid: str) -> float:
+    """Skumulowany czas CPU procesu przez GetProcessTimes (100 ns -> s)."""
     try:
-        digits = text.strip().replace(",", "").replace(" K", "").replace("K", "")
-        return round(int(digits) / 1024, 1)
+        proc_id = int(pid)
     except (ValueError, TypeError):
         return 0.0
+    h = ctypes.windll.kernel32.OpenProcess(0x1000, False, proc_id)
+    if not h:
+        return 0.0
+    try:
+        created, exited, kernel, user = FILETIME(), FILETIME(), FILETIME(), FILETIME()
+        ok = ctypes.windll.kernel32.GetProcessTimes(
+            h,
+            ctypes.byref(created), ctypes.byref(exited),
+            ctypes.byref(kernel), ctypes.byref(user),
+        )
+        if ok:
+            return round((ft_int(kernel) + ft_int(user)) / 10_000_000.0, 3)
+    except Exception:  # noqa: BLE001
+        pass
+    finally:
+        ctypes.windll.kernel32.CloseHandle(h)
+    return 0.0
 
 
 def processes() -> list[dict]:
+    """tasklist daje nazwę/PID/RSS; CPU z Win32 (tasklist nie ma kolumny CPU)."""
     try:
         out = subprocess.run(
             ["tasklist", "/FO", "CSV", "/NH"],
@@ -75,14 +99,14 @@ def processes() -> list[dict]:
     rows = []
     for line in out.splitlines():
         fields = next(csv.reader([line]), None)
-        if not fields or len(fields) < 7:
+        if not fields or len(fields) < 5:
             continue
         rows.append(
             {
                 "name": fields[0],
                 "pid": fields[1],
                 "mem_mb": parse_mem(fields[4]),
-                "cpu_s": parse_clock(fields[6]),
+                "cpu_s": process_cpu_s(fields[1]),
             }
         )
     return rows

@@ -162,6 +162,46 @@ prawą jest zgodne z paczkami co ~20–25 ms. Naprawa powinna celować w
 odciążenie wątku głównego albo w przesunięcie obsługi inputu do
 własnego wątku z wyższym priorytetem (MMCSS/THREAD_PRIORITY), nie w SCTP.
 
+## PODSUMOWANIE TESTÓW 1A / 1A-powtórka / 1B (2026-11-28)
+
+Wszystkie biegi: `KOBUZ_INPUT_TIMING=1`, **bez** `KOBUZ_MOUSE_FLUSH_MS`
+(domyślnie 4 ms) i **bez** `KOBUZ_THREAD_PRIORITY` (priorytety ON).
+Wyniki analizy: `tools/analyze_test.py` → `captures/<katalog>/analysis.md`.
+
+| Test | Katalog | Czas | Wideo | `queue_to_pump` p50 med/max | `input_to_send` max | focus | `live_input` |
+|---|---|---|---|---|---|---|---|
+| 1A | `test_new_4ms_1` | 180 s, rc=0 | 70 132/70 132, 0 odrz. | ~18 / 22,7 ms | 25,2 ms | 8 | 7 325 |
+| 1A-powt. | `test_new_4ms_1b` | ~323 s, przerwany | 212 505/212 505, 0 odrz. | ~17,6 / 22,7 ms | **264 ms** (1 outlier) | 24 | 11 953 |
+| 1B | `test_new_4ms_2` | ~364 s, przerwany | 265 333/265 333, 0 odrz. | ~17,6 / 22,7 ms | **264 ms** (1 outlier) | 46 | 15 304 |
+
+Audio we wszystkich biegach: `SRTP bad=0`, `decerr=0`, preroll 80 ms,
+FPS średnio ~58, `rx_kbps` średnio 4,3–4,8 Mb/s. Użytkownik: obraz na starcie
+rozmyty przez kilka sekund, potem ostry; dźwięk czysty, timing prawidłowy;
+kliki/scroll działają; przejście na Chrome z JS — bez problemów z obrazem
+i dźwiękiem. Kursor przy ruchu L→P „po prostu skacze"; gwałtowne i długie
+ruchy ocenione jako płynne.
+
+Wnioski twarde:
+1. **Priorytety + 4 ms nie poprawiły opóźnienia inputu.** Mediana `queue_to_pump
+   p50` w liniach z ruchem myszy to ~17,6 ms, max 22,7 ms — kryterium <8 ms
+   nadal niespełnione. Wyniki są powtarzalne w trzech biegach.
+2. `sctp_->send()` = 200–378 µs (p95), `queue_drops=0` → SCTP i kolejka Raw
+   Input **nie są** wąskim gardłem.
+3. Jeden outlier `input_to_send=263 744 µs` przy `queue_to_pump p50=51 µs`
+   → blokada występuje **między pumpą a `send()`** w workerze inputu,
+   nie w Raw Input ani w SCTP.
+4. Liczba zmian fokusu (8/24/46) jest w dużej mierze efektem klikania
+   w okno harnessu przez użytkownika — nie interpretuj jej jako regresji kodu.
+5. Dane CPU z `1B_harness/report.md` są **nieważne**: `tasklist` zwrócił tylko
+   5 kolumn (brak CPU Time), więc próbnik pominął wszystkie procesy.
+   Błąd naprawiony w `tools/sample_cpu.py` (CPU z `GetProcessTimes`),
+   ale pomiar CPU trzeba powtórzyć w kolejnej sesji.
+6. Użytkownik zdecydował, że trzeci bieg 1C nie jest potrzebny — wyniki
+   są powtarzalne. Wariant z `KOBUZ_THREAD_PRIORITY=0` (2A/2B) pozostaje
+   nieprzetestowany.
+
+Szczegóły i wiadomość dla agenta: `docs/AGENT_MESSAGE.md`.
+
 ## Twarde zasady
 - Nie cofaj commitów ani nie wprowadzaj poprawek „na ślepo" — użytkownik
   wyraźnie powiedział: nie naprawiać do zrzutów.
