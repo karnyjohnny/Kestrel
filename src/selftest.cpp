@@ -199,6 +199,12 @@ void test_nvst_input() {
     check(key_down.route == input::Route::ControlReliable, "NVST input: klawisz na SID 0");
     check(bytes::to_hex(input::control_keepalive(0)) == "0002040000000000",
           "NVST input: keepalive golden");
+    const auto afk = input::anti_afk_pulse(0x015b15b1);
+    check(afk.size() == 2, "NVST input: anti-AFK to 2 komunikaty (F13 down/up)");
+    check(afk[0].size() == 52 && afk[0][16] == 0x03 &&
+          afk[0][21] == 0x7c, "NVST input: F13 down (VK 0x7C)");
+    check(afk[1][16] == 0x04 && afk[1][21] == 0x7c,
+          "NVST input: F13 up (VK 0x7C)");
 }
 
 int run_selftest() {

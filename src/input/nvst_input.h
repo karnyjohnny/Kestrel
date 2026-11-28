@@ -26,5 +26,7 @@ EncodedInput key(std::uint16_t virtual_key, std::uint16_t modifiers, bool down,
 // 8 komunikatów aktywacji wysyłanych po PLAY na kanale reliable.
 std::vector<std::vector<std::uint8_t>> activation_chain(std::uint64_t timestamp_us);
 std::vector<std::uint8_t> control_keepalive(std::uint32_t stream_value);
+// VK 0x7C (F13) down+up — anti-AFK z klienta referencyjnego.
+std::vector<std::vector<std::uint8_t>> anti_afk_pulse(std::uint64_t timestamp_us);
 
 }  // namespace kobuz::input

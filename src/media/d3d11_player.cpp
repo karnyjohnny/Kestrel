@@ -88,6 +88,13 @@ float4 main(float4 p : SV_POSITION, float2 uv : TEXCOORD0) : SV_TARGET {
   return float4(saturate(rgb),1.0);
 })";
 
+const char* kBgraShader = R"(
+Texture2D<float4> tex : register(t0);
+SamplerState smp : register(s0);
+float4 main(float4 p : SV_POSITION, float2 uv : TEXCOORD0) : SV_TARGET {
+  return tex.Sample(smp, uv);
+})";
+
 bool compile_shader(ID3D11Device* device, const char* src, const char* target,
                     ID3DBlob** out, std::string& error) {
     ID3DBlob* errors = nullptr;
@@ -115,7 +122,10 @@ struct D3D11Player::Impl {
     ID3D11RenderTargetView* rtv = nullptr;
     ID3D11VertexShader* vs = nullptr;
     ID3D11PixelShader* ps = nullptr;
+    ID3D11PixelShader* ps_bgra = nullptr;
     ID3D11SamplerState* sampler = nullptr;
+    ID3D11Texture2D* overlay_tex = nullptr;
+    ID3D11ShaderResourceView* overlay_srv = nullptr;
     int dst_w = 0, dst_h = 0;
     int src_w = 1280, src_h = 720;
 
@@ -145,6 +155,9 @@ struct D3D11Player::Impl {
         if (hw) av_buffer_unref(&hw);
         release_views();
         safe_release(sampler);
+        safe_release(overlay_srv);
+        safe_release(overlay_tex);
+        safe_release(ps_bgra);
         safe_release(ps);
         safe_release(vs);
         safe_release(rtv);
@@ -213,6 +226,12 @@ struct D3D11Player::Impl {
                                        nullptr, &ps);
         safe_release(blob);
         if (FAILED(hr)) { error = "CreatePixelShader=" + hr_string(hr); return false; }
+
+        if (!compile_shader(device, kBgraShader, "ps_4_0", &blob, error)) return false;
+        hr = device->CreatePixelShader(blob->GetBufferPointer(), blob->GetBufferSize(),
+                                       nullptr, &ps_bgra);
+        safe_release(blob);
+        if (FAILED(hr)) { error = "CreatePixelShader(BGRA)=" + hr_string(hr); return false; }
 
         D3D11_SAMPLER_DESC sd{};
         sd.Filter = D3D11_FILTER_MIN_MAG_LINEAR_MIP_POINT;
@@ -366,6 +385,85 @@ bool D3D11Player::running() const { return impl_ && impl_->window != nullptr; }
 
 void* D3D11Player::native_window() const {
     return impl_ ? static_cast<void*>(impl_->window) : nullptr;
+}
+
+bool D3D11Player::render_overlay(const std::vector<std::string>& lines) {
+    if (!impl_ || !impl_->context || !impl_->device) return false;
+    constexpr int width = 1024, height = 360;
+    if (!impl_->overlay_tex) {
+        D3D11_TEXTURE2D_DESC td{};
+        td.Width = width; td.Height = height;
+        td.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+        td.MipLevels = 1; td.ArraySize = 1;
+        td.SampleDesc.Count = 1;
+        td.Usage = D3D11_USAGE_DYNAMIC;
+        td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+        td.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+        HRESULT hr = impl_->device->CreateTexture2D(&td, nullptr, &impl_->overlay_tex);
+        if (FAILED(hr)) return false;
+        hr = impl_->device->CreateShaderResourceView(impl_->overlay_tex, nullptr,
+                                                     &impl_->overlay_srv);
+        if (FAILED(hr)) return false;
+    }
+    // Rysujemy tekst przez GDI do DIB, potem kopiujemy do tekstury D3D11.
+    BITMAPINFO bi{};
+    bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bi.bmiHeader.biWidth = width;
+    bi.bmiHeader.biHeight = -height;  // top-down
+    bi.bmiHeader.biPlanes = 1;
+    bi.bmiHeader.biBitCount = 32;
+    bi.bmiHeader.biCompression = BI_RGB;
+    HDC dc = CreateCompatibleDC(nullptr);
+    void* bits = nullptr;
+    HBITMAP bitmap = CreateDIBSection(dc, &bi, DIB_RGB_COLORS, &bits, nullptr, 0);
+    if (!bitmap) { DeleteDC(dc); return false; }
+    HGDIOBJ old = SelectObject(dc, bitmap);
+    RECT panel{0, 0, width, height};
+    HBRUSH brush = CreateSolidBrush(RGB(14, 14, 20));
+    FillRect(dc, &panel, brush);
+    DeleteObject(brush);
+    HFONT font = CreateFontA(30, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+                             DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+                             DEFAULT_QUALITY, DEFAULT_PITCH | FF_SWISS, "Segoe UI");
+    SelectObject(dc, font);
+    SetBkMode(dc, TRANSPARENT);
+    SetTextColor(dc, RGB(235, 235, 240));
+    for (std::size_t i = 0; i < lines.size() && i < 6; ++i) {
+        TextOutA(dc, 36, static_cast<int>(28 + i * 48), lines[i].c_str(),
+                 static_cast<int>(lines[i].size()));
+    }
+    GdiFlush();
+
+    D3D11_MAPPED_SUBRESOURCE mapped{};
+    if (FAILED(impl_->context->Map(impl_->overlay_tex, 0, D3D11_MAP_WRITE_DISCARD,
+                                   0, &mapped))) {
+        SelectObject(dc, old); DeleteObject(font); DeleteObject(bitmap); DeleteDC(dc);
+        return false;
+    }
+    for (int y = 0; y < height; ++y) {
+        std::memcpy(static_cast<unsigned char*>(mapped.pData) +
+                        static_cast<std::size_t>(y) * mapped.RowPitch,
+                    static_cast<const unsigned char*>(bits) +
+                        static_cast<std::size_t>(y) * width * 4,
+                    static_cast<std::size_t>(width) * 4);
+    }
+    impl_->context->Unmap(impl_->overlay_tex, 0);
+    SelectObject(dc, old); DeleteObject(font); DeleteObject(bitmap); DeleteDC(dc);
+
+    impl_->context->OMSetRenderTargets(1, &impl_->rtv, nullptr);
+    D3D11_VIEWPORT vp{};
+    vp.TopLeftX = static_cast<float>((impl_->dst_w - width) / 2);
+    vp.TopLeftY = static_cast<float>((impl_->dst_h - height) / 2);
+    vp.Width = width; vp.Height = height; vp.MinDepth = 0; vp.MaxDepth = 1;
+    impl_->context->RSSetViewports(1, &vp);
+    impl_->context->IASetInputLayout(nullptr);
+    impl_->context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    impl_->context->VSSetShader(impl_->vs, nullptr, 0);
+    impl_->context->PSSetShader(impl_->ps_bgra, nullptr, 0);
+    impl_->context->PSSetSamplers(0, 1, &impl_->sampler);
+    impl_->context->PSSetShaderResources(0, 1, &impl_->overlay_srv);
+    impl_->context->Draw(3, 0);
+    return SUCCEEDED(impl_->swap->Present(0, 0));
 }
 
 }  // namespace kobuz::media

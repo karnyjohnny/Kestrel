@@ -25,6 +25,7 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <cstdio>
 #include <deque>
 #include <fstream>
 #include <functional>
@@ -40,6 +41,7 @@
 namespace {
 
 std::atomic<std::uint64_t> g_live_input_events{0};
+bool g_free_tier_clock = false;  // --free-tier: zegar pozostałego czasu w overlayu
 
 // Wątek utrzymujący input: keepalive 0x0200 / 3 s, jiggle 1px / 2 s
 // i symulowane kliknięcie / 5 s. Wzorzec z N3350Now (anti-AFK), działa
@@ -53,8 +55,7 @@ public:
         worker_ = std::thread([this]() {
             using namespace std::chrono;
             auto keepalive = steady_clock::now() + seconds(3);
-            auto jiggle = steady_clock::now() + seconds(2);
-            auto click = steady_clock::now() + seconds(5);
+            auto jiggle = steady_clock::now() + seconds(60);
             std::uint16_t modifiers = 0;
             std::int32_t pending_dx = 0, pending_dy = 0;
             auto next_mouse_flush = steady_clock::now();
@@ -83,6 +84,14 @@ public:
                 // Prawdziwy input: tylko gdy okno strumienia jest na fokusie.
                 const bool focused = window_ != nullptr && GetForegroundWindow() == window_;
                 for (const auto& event : raw_.poll(focused)) {
+                    // Ctrl+G przełącza overlay i NIE idzie do gry.
+                    if (event.kind == kobuz::input::RawEvent::Kind::Key &&
+                        event.a == 0x47 && (modifiers & 0x02) != 0 && event.down != 0) {
+                        overlay_.store(!overlay_.load());
+                        anti_afk_.store(overlay_.load());
+                        continue;
+                    }
+                    if (overlay_.load()) continue;
                     ++g_live_input_events;
                     const auto stamp = kobuz::input::now_us();
                     if (event.kind == kobuz::input::RawEvent::Kind::MouseMove) {
@@ -124,24 +133,22 @@ public:
                     sctp_->send(0, 53, message, false);
                     keepalive = now + seconds(3);
                 }
-                if (now >= jiggle && sctp_) {
-                    const auto message = kobuz::input::mouse_relative(
-                        1, 0, kobuz::input::now_us());
-                    sctp_->send(6, 53, message.bytes, true, 300);
-                    jiggle = now + seconds(2);
-                }
-                if (now >= click && sctp_) {
-                    const auto stamp = kobuz::input::now_us();
-                    const auto down = kobuz::input::mouse_button(1, true, stamp);
-                    const auto up = kobuz::input::mouse_button(1, false, stamp);
-                    sctp_->send(0, 53, down.bytes, false);
-                    sctp_->send(0, 53, up.bytes, false);
-                    click = now + seconds(5);
+                // Anti-AFK to F13 (VK 0x7C), NIE ruch myszy — mysz klikala
+                // graczowi w trakcie logowania. Wlaczony tylko przy overlayzie.
+                if (anti_afk_.load() && now >= jiggle && sctp_) {
+                    const auto pulse = kobuz::input::anti_afk_pulse(kobuz::input::now_us());
+                    for (const auto& message : pulse) sctp_->send(0, 53, message, false);
+                    jiggle = now + seconds(60);
                 }
                 std::this_thread::sleep_for(milliseconds(10));
             }
         });
     }
+    void set_overlay(bool open) {
+        overlay_.store(open);
+        anti_afk_.store(open);  // F13 tylko gdy input jest zatrzymany overlayem
+    }
+    bool overlay_open() const { return overlay_.load(); }
     ~InputPump() {
         stop_.store(true);
         raw_.stop();
@@ -149,6 +156,8 @@ public:
     }
 private:
     std::atomic<bool> stop_{false};
+    std::atomic<bool> overlay_{false};
+    std::atomic<bool> anti_afk_{false};
     std::thread worker_;
     kobuz::net::SctpClient* sctp_ = nullptr;
     HWND window_ = nullptr;
@@ -163,7 +172,8 @@ void help() {
                  "  kobuz --signal-check PLIK  OPTIONS/DESCRIBE/SETUP/ANNOUNCE bez PLAY\n"
                  "  kobuz --srtp-check HANDOFF CSV VIDEOLOG  odszyfruj pakiet ze zrzutu\n"
                  "  kobuz --stream HANDOFF SEKUNDY PLIK.264  przechwyt wideo (bez renderera)\n"
-                 "  kobuz --play HANDOFF SEKUNDY           strumien + okno D3D11VA (zero-copy)\n"
+                 "  kobuz --play HANDOFF SEKUNDY [--free-tier]  strumien + okno D3D11VA\n"
+                  "         Ctrl+G w oknie: overlay z zegarem, RESUME (1) i EXIT (2)\n"
                   "  kobuz --decode-test PLIK.264            dekod offline (libavcodec)\n"
                  "  kobuz --help\n";
 }
@@ -618,10 +628,57 @@ int stream_session(const char* handoff_path, int seconds, const char* out_path,
     const auto start = std::chrono::steady_clock::now();
     auto next_report = start + std::chrono::seconds(1);
     std::uint64_t last_packets = 0;
-    while (std::chrono::steady_clock::now() - start < std::chrono::seconds(seconds)) {
+    bool overlay_was_open = false;
+    auto first_frame = std::chrono::steady_clock::time_point{};
+    auto next_overlay = std::chrono::steady_clock::now();
+    bool exit_from_overlay = false;
+    while (std::chrono::steady_clock::now() - start < std::chrono::seconds(seconds)
+           && !exit_from_overlay) {
         auto datagram = video_socket.receive(error);
         if (datagram) video.push(datagram->bytes);
         else std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        if (video.frames() > 0 && first_frame.time_since_epoch().count() == 0) {
+            first_frame = std::chrono::steady_clock::now();
+        }
+        if (player) {
+            const bool overlay_open = input_pump.overlay_open();
+            if (overlay_open != overlay_was_open) {
+                // W overlayu oddajemy kursor graczowi; po zamknięciu znów go chowamy.
+                ShowCursor(overlay_open ? TRUE : FALSE);
+                if (!overlay_open && player->native_window()) {
+                    RECT rect{};
+                    GetWindowRect(static_cast<HWND>(player->native_window()), &rect);
+                    ClipCursor(&rect);
+                } else {
+                    ClipCursor(nullptr);
+                }
+                overlay_was_open = overlay_open;
+            }
+            if (overlay_open && std::chrono::steady_clock::now() >= next_overlay) {
+                next_overlay = std::chrono::steady_clock::now() + std::chrono::milliseconds(200);
+                const auto elapsed = std::chrono::duration_cast<std::chrono::seconds>(
+                    std::chrono::steady_clock::now() - first_frame).count();
+                char clock_text[96];
+                if (g_free_tier_clock) {
+                    const long long remaining = 3600 - elapsed;
+                    std::snprintf(clock_text, sizeof(clock_text),
+                                  "czas gry %02lld:%02lld:%02lld | free tier pozostalo %02lld:%02lld:%02lld",
+                                  elapsed / 3600, (elapsed / 60) % 60, elapsed % 60,
+                                  remaining / 3600, (remaining / 60) % 60, remaining % 60);
+                } else {
+                    std::snprintf(clock_text, sizeof(clock_text), "czas od pierwszej klatki %02lld:%02lld:%02lld",
+                                  elapsed / 3600, (elapsed / 60) % 60, elapsed % 60);
+                }
+                player->render_overlay({
+                    "kobuz — GeForce NOW",
+                    clock_text,
+                    "[1] RESUME    [2] EXIT",
+                    "Ctrl+G — wroc do gry (anti-AFK F13 wlaczony)",
+                });
+                if (GetAsyncKeyState('1') & 0x8000) input_pump.set_overlay(false);
+                if (GetAsyncKeyState('2') & 0x8000) exit_from_overlay = true;
+            }
+        }
         // Bundle: dane SCTP niosą feedback/aktywację inputu; bez nich
         // serwer zatrzymuje wideo po początkowym burstcie.
         drain_bundle();
@@ -943,6 +1000,9 @@ int main(int argc, char** argv) {
         }
         int seconds = 15;
         try { seconds = std::stoi(argv[3]); } catch (...) { /* domyslne 15 s */ }
+        for (int i = 4; i < argc; ++i) {
+            if (std::string_view(argv[i]) == "--free-tier") g_free_tier_clock = true;
+        }
         return stream_session(argv[2], seconds, "captures/live_play.264", true);
     }
     if (command == "--srtp-check") {

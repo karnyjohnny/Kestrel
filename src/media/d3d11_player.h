@@ -7,6 +7,7 @@
 #include <memory>
 #include <string>
 #include <string_view>
+#include <vector>
 
 struct AVFrame;
 
@@ -25,6 +26,9 @@ public:
     void drain();
     bool running() const;
     void* native_window() const;  // HWND dla Raw Input (fokus okna)
+    // Panel overlayu (tylko wewnątrz okna strumienia). Wywoływane co klatkę,
+    // gdy overlay jest otwarty; tekst przygotowuje klient.
+    bool render_overlay(const std::vector<std::string>& lines);
 
 private:
     struct Impl;

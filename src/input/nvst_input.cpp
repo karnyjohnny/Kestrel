@@ -105,6 +105,13 @@ std::vector<std::uint8_t> control_keepalive(std::uint32_t stream_value) {
     return control_command(0x0200, payload);
 }
 
+std::vector<std::vector<std::uint8_t>> anti_afk_pulse(std::uint64_t timestamp_us) {
+    // Referencja: opennow-streamer-core:1604-1648, VK 0x7C, bez modyfikatorow.
+    const auto down = key(0x7C, 0, true, timestamp_us).bytes;
+    const auto up = key(0x7C, 0, false, timestamp_us).bytes;
+    return {down, up};
+}
+
 std::vector<std::vector<std::uint8_t>> activation_chain(std::uint64_t timestamp_us) {
     // Dokładne wektory golden z nvst_input.rs:1896-1914. Znacznik czasu w
     // wiadomościach 1 i 7 aktualizujemy tylko w polach, które Rust wypełnia
