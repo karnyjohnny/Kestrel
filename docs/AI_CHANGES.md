@@ -62,3 +62,86 @@ handoffu, FEC/NACK i skoki `frame_index`, utrata focusu/Alt+Tab,
 rosnący PMM/heap w PCM/FFmpeg/WASAPI, `D3D11` zwalnianie ramek albo
 nieoczekiwane zamknięcie SCTP/RTSP. Niezweryfikowane bez 3600 s live;
 nie dodano testu automatycznego ani zmiany refreshu w czasie sesji.
+
+## 2026-11-28 — analiza „ścinanego" inputu i zarządzanie rdzeniami
+
+**Objaw do rozdzielenia od jitteru obrazu:** płynność gry zależy jednocześnie
+od opóźnienia WM_INPUT → kolejka → SCTP, częstotliwości i regularności
+prezentacji klatki oraz czasu dostarczenia komend do serwera. Należy mierzyć
+całe opóźnienie, nie oceniać tylko na podstawie FPS.
+
+**Obecny tor inputu:** urządzenie dostarcza WM_INPUT do osobnego wątku
+Raw Input, który zbiera maksymalnie 512 zdarzeń. Wątek główny co 10 ms
+przenosi ruch i klawisze do SCTP; ruch jest dodatkowo koalescowany co 8 ms,
+a wielkie deltę rozbijane na pakiety po -32768/+32767. Jest to potencjalne
+źródło regularnego 8–10 ms kroku, a przy obciążeniu CPU — większych skoków.
+Nie jest dowodem, że 10 ms musi występować — to granica na rejestrowaniu
+zmiany, a nie gwarancja opóźnienia.
+
+**Potencjalne przyczyny „ścinania":**
+
+1. Nadmiar synchronizacji/wątków: main loop śpi 1–20 ms w kilku miejscach,
+   input ma osobny wątek, Raw Input kolejny wątek, audio trzeci. Na 2
+   logical processors to może częściej przetasować gotowe wątki niż na mocnym
+   CPU, zwłaszcza gdy wątki konkurują z usługami Windows i Vx/VSync.
+2. Koalescencja 8 ms przy 60–125 pakietach/s może kumulować myszę, zamiast
+   zachować pełną częstotliwość sygnału. 16 ms zachowanie było wcześniej
+   uznane za zbyt szarpane; obecne 8 ms jest kompromisem, ale nadal powinno
+   być porównane z trybem natychmiastowym i 4 ms.
+3. `usrsctp_sendv()` inputu może być wołane z wątku InputPump, a `poll()`,
+   `inject()` i `flush_tx()` z wątku głównego. Szczegółowe własności
+   bezpieczeństwa wątków usrsctp powinny zostać potwierdzone testem; dodanie
+   przypadkowej kolejki nie może utworzyć kolejnego opóźnienia.
+4. Zamiast liczyć opóźnienie od surowego `lLastX`, czas `now_us()` jest
+   tworzone dopiero po agregacji i po `poll()`. W kodzie brak znacznika
+   czasu przychodzącego z WM_INPUT. Nie wiadomo więc, ile czasu spędza ruch
+   w kolejce.
+5. Klatka ma osobny timer i jest zależna od pętli głównej: wątek video
+   wyleciający z `recv` i prezentowanie po dekompilowaniu AU współdzieli CPU
+   z pollami. Oficjalny/native/OpenNow może używać zdarzeń i wyższej
+   priorytetyzacji; bez pomiaru nie należy przypisywać problemu samemu SRTP.
+
+**Najbardziej obiecujący wariant na N3350:** jeden niezależny wątek inputu
+przy priorytecie + co najmniej jeden osobny wątek transportu, bez spin
+głównego, bez wake co 1 ms bez danych i bez blokowania `poll()` na D3D11.
+Raw WM_INPUT powinien dodawać timestamp i dy/dx do kolejki SPSC, input pump
+powinien łączyć tylko jednorodne ruchy, a wysyłanie PR-SCTP powinno działać
+po jednym właścicielu usrsctp. Szybkość ma wynikać z krótkich, przewidywalnych
+ścieżek: WM_INPUT → kolejka → SCTP, a nie z „więcej priorytetów” wszędzie.
+
+**Zarządzanie rdzeniami — plan lokalny:**
+
+- Zmierzyć `GetLogicalProcessorInformation`, affinity i `%CPU` osobno dla:
+  wątku głównego, Raw Input, InputPump, audio, usrsctp/DTLS i workerów D3D11.
+- Najpierw bez affinities sprawdzić p50/p95 dla opóźnienia WM_INPUT i
+  błyskawiczności klatki.
+- Próby: wszystkie rdzenie, core0, core1, oraz dedicate/bedzie:
+  mały proces input/DTLS na core0, video/audio na core1. Nie stosować
+  twardego przypięcia procesu, które przenosi wszystko na jeden core i może
+  pogarszać; testować pojedyncze wątki krytyczne.
+- Priorytety rozsądnie: `INPUT`/`TIME_CRITICAL` tylko po lokalnym teście,
+  nie przez ustawianie priorytetu dla wszystkich wątków. Dla transportu:
+  `THREAD_PRIORITY_ABOVE_NORMAL`; dla Raw/Input pump: `HIGHEST`, ale tylko
+  jeśli pomiar potwierdzi stabilność. MMCSS może działać dla audio.
+- Niekoherencja jest gorsza niż wolniejszy lecz przewidywalny rendering:
+  N3350 ma ograniczony cache i dwa logical core, więc często 60 fps z
+  8–12 ms wariancji może być lepsze niż 60 fps z sporadycznymi 40 ms stallami.
+
+**Konkretne pomiary, które agent powinien dodać opcjonalnie:**
+
+1. timestamp `QPC` w `RawInputSource::push_raw`, w `poll`, tuż przed
+   `usrsctp_sendv()` i po zwrocie.
+2. histogram opóźnienia dy/dx: p50/p95/p99, max oraz liczba ramek >8/16/33 ms.
+3. okresy: `WM_INPUT` co zdarzenie, flush mouse co 4/8/16 ms, SCTP send,
+   receive/video frame. Dodatkowo `present` od 1. klatki i GPU event.
+4. counters: liczba zdarzeń w kolejce, dropy kolejki, pakiety na sek.
+   pakiety spóźnione/expired, użycie CPU per wątek i `%DPC/Interrupt`.
+5. warianty eksperymentalne bez zmiany w produkcji:
+   4/8/16 ms mouse flush, natychmiastowy flush przy button/key, jeden
+   2-ms bucket vs bez buforu, RT priority vs normal, i affinity na każdy core.
+
+**Kryterium sukcesu dla wrażenia gry:** nie szukać tylko średniej.
+Cel: p95 mouse-to-SCTP <8 ms na N3350, p99 <16 ms przy normalnym obciążeniu,
+brak „długich" stallów >33 ms, 99% klawiszy i przycisków wysłanych natychmiast
+(bez koalescencji). Dodatkowo 60 FPS prezentacji z p95 frame jitter <16.7 ms.
+Te progi są hipotezą do zweryfikowania — nie są zgłoszone jako osiągnięte.
