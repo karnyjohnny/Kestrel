@@ -1,5 +1,33 @@
 # Zmiany AI
 
+## 2026-11-28 — diagnostyka inputu i pracy po utracie fokusu
+
+**Problem:** test A pokazał skokowy kursor, a test C pokazał utrzymanie
+ostrego obrazu w tle przez natywny GFN. Nie było pomiarów łączących czas
+`WM_INPUT` → kolejka → wysłanie SCTP ani porównania przepływu wideo przy
+`WM_KILLFOCUS`/zmianie okna.
+
+**Zmiana:** `KOBUZ_INPUT_TIMING=1` włącza QPC na wejściu do kolejki Raw Input
+i raportuje raz na sekundę p50/p95/p99 opóźnienia kolejki oraz input→SCTP,
+p95 czasu `send`, liczbę ruchów/pakietów i przepełnienia kolejki. Loguje też
+zmiany `GetForegroundWindow()` oraz stan fokusu i przychodzące kb/s/FPS
+strumienia. Bez zmiennej środowiskowej timestampy QPC i raportowanie są
+wyłączone. Zapis `DebugLog` jest teraz chroniony mutexem, bo diagnostyczny
+wątek inputu i wątek odbioru zapisują do niego równolegle.
+
+**Eksperyment:** porównać w tym samym 90 s scenariuszu ruch myszy w grze oraz
+przełączenie na JS-obciążoną przeglądarkę. Ustawić `KOBUZ_INPUT_TIMING=1`;
+zestawić `kobuz_debug/input.log` i `kobuz_debug/video.log` w okolicach
+wierszy `focus focused=0/1`. Wysokie `queue_to_pump` wskazuje na polling
+Raw Input/InputPump, wysokie `input_to_send` przy niskim `queue_to_pump` na
+koalescencję lub SCTP, a zmiana `rx_kbps`/`frames_per_second` po utracie
+fokusu na ścieżkę tła/transportu. Bez pomiaru nie zmieniono priorytetów
+wątków, MMCSS ani affinity.
+
+**Weryfikacja:** niezweryfikowane buildem Windows ani sesją live w tym
+środowisku. Logika diagnostyczna jest opt-in; nie zmienia formatu inputu,
+harmonogramu wysyłania, dekodowania, SRTP ani polityki fokusu.
+
 ## 2026-11-28 — usuniecie warm-present z domyslnej sciezki
 
 **Problem:** czarny `Present(0,0)` wykonany w `open()` przed kompilacja

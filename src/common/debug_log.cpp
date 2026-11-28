@@ -40,6 +40,7 @@ DebugLog::~DebugLog() {
 }
 
 void DebugLog::write(std::string_view sink, std::string_view message) {
+    std::lock_guard<std::mutex> lock(mutex_);
     const auto now = std::chrono::steady_clock::now();
     const auto total = std::chrono::duration_cast<std::chrono::microseconds>(now - origin_).count();
     const auto delta = std::chrono::duration_cast<std::chrono::microseconds>(now - last_).count();

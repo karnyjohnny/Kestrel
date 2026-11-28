@@ -35,6 +35,7 @@ extern "C" {
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <cstdint>
 #include <deque>
 #include <fstream>
 #include <functional>
@@ -60,16 +61,42 @@ public:
     void start(kobuz::net::SctpClient* sctp, void* stream_window) {
         sctp_ = sctp;
         window_ = static_cast<HWND>(stream_window);
+        timing_enabled_ = std::getenv("KOBUZ_INPUT_TIMING") != nullptr;
         raw_.start(window_);
         worker_ = std::thread([this]() {
             using namespace std::chrono;
+            LARGE_INTEGER qpc_frequency{};
+            if (timing_enabled_) QueryPerformanceFrequency(&qpc_frequency);
+            const auto qpc_now = []() {
+                LARGE_INTEGER timestamp{};
+                QueryPerformanceCounter(&timestamp);
+                return static_cast<std::uint64_t>(timestamp.QuadPart);
+            };
+            const auto qpc_to_us = [&qpc_frequency](std::uint64_t ticks) {
+                if (qpc_frequency.QuadPart <= 0) return std::uint64_t{0};
+                return ticks * 1000000 / static_cast<std::uint64_t>(qpc_frequency.QuadPart);
+            };
+            const auto percentile = [](std::vector<std::uint64_t>& samples, std::size_t p) {
+                if (samples.empty()) return std::uint64_t{0};
+                std::sort(samples.begin(), samples.end());
+                const std::size_t index = (samples.size() - 1) * p / 100;
+                return samples[index];
+            };
             auto keepalive = steady_clock::now() + seconds(3);
             auto jiggle = steady_clock::now() + seconds(60);
             std::uint16_t modifiers = 0;
             std::int32_t pending_dx = 0, pending_dy = 0;
+            std::uint64_t first_pending_qpc = 0;
             bool was_focused = false;
             bool was_overlay = false;
             auto next_mouse_flush = steady_clock::now();
+            auto next_timing_report = steady_clock::now() + seconds(1);
+            std::vector<std::uint64_t> queue_latency_us;
+            std::vector<std::uint64_t> input_to_send_us;
+            std::vector<std::uint64_t> sctp_send_us;
+            std::uint64_t mouse_events = 0;
+            std::uint64_t mouse_packets = 0;
+            std::uint64_t last_dropped_events = 0;
             // Koalescencja ruchu myszy: Raw Input potrafi wygenerować >200
             // zdarzeń/s. Wysyłanie każdego osobnym pakietem SCTP zatykało
             // kolejkę i serwer zamykał DTLS close_notify (~3306 zdarzeń).
@@ -85,21 +112,42 @@ public:
                         std::clamp<std::int32_t>(dy, -32768, 32767));
                     const auto message = kobuz::input::mouse_relative(
                         x, y, kobuz::input::now_us());
+                    const auto send_begin = timing_enabled_ ? qpc_now() : 0;
+                    if (timing_enabled_ && first_pending_qpc != 0) {
+                        input_to_send_us.push_back(qpc_to_us(send_begin - first_pending_qpc));
+                    }
                     sctp_->send(6, 53, message.bytes, true, 300);  // PR-SCTP TTL
+                    if (timing_enabled_) {
+                        sctp_send_us.push_back(qpc_to_us(qpc_now() - send_begin));
+                    }
+                    if (timing_enabled_) ++mouse_packets;
                     dx -= x;
                     dy -= y;
                 }
+                first_pending_qpc = 0;
             };
             while (!stop_.load()) {
                 const auto now = steady_clock::now();
                 // Prawdziwy input: tylko gdy okno strumienia jest na fokusie.
-                const bool focused = window_ != nullptr && GetForegroundWindow() == window_;
+                const HWND foreground = GetForegroundWindow();
+                const bool focused = window_ != nullptr && foreground == window_;
                 const bool overlay_now = overlay_.load();
+                if (timing_enabled_ && focused != was_focused) {
+                    DWORD foreground_pid = 0;
+                    const DWORD foreground_tid =
+                        foreground ? GetWindowThreadProcessId(foreground, &foreground_pid) : 0;
+                    KLOG("input", "focus focused=" << focused
+                         << " window=0x" << std::hex << reinterpret_cast<std::uintptr_t>(window_)
+                         << " foreground=0x" << reinterpret_cast<std::uintptr_t>(foreground)
+                         << std::dec << " foreground_pid=" << foreground_pid
+                         << " foreground_tid=" << foreground_tid);
+                }
                 // Zmiana fokusu/overlayu: odrzucamy niezflushowaną deltę i
                 // modyfikatory — inaczej po powrocie do okna leci stary, duży
                 // ruch myszy i kursor „skacze".
                 if ((!focused && was_focused) || (overlay_now && !was_overlay)) {
                     pending_dx = pending_dy = 0;
+                    first_pending_qpc = 0;
                     modifiers = 0;
                 }
                 was_focused = focused;
@@ -116,6 +164,14 @@ public:
                     ++g_live_input_events;
                     const auto stamp = kobuz::input::now_us();
                     if (event.kind == kobuz::input::RawEvent::Kind::MouseMove) {
+                        if (timing_enabled_) {
+                            ++mouse_events;
+                            if (event.qpc_ticks != 0) {
+                                const auto processed = qpc_now();
+                                queue_latency_us.push_back(qpc_to_us(processed - event.qpc_ticks));
+                                if (first_pending_qpc == 0) first_pending_qpc = event.qpc_ticks;
+                            }
+                        }
                         pending_dx += event.a;
                         pending_dy += event.b;
                     } else if (event.kind == kobuz::input::RawEvent::Kind::MouseButton) {
@@ -161,6 +217,37 @@ public:
                     for (const auto& message : pulse) sctp_->send(0, 53, message, false);
                     jiggle = now + seconds(60);
                 }
+                if (timing_enabled_ && now >= next_timing_report) {
+                    const auto dropped = raw_.dropped_events();
+                    const auto queue_dropped = dropped - last_dropped_events;
+                    last_dropped_events = dropped;
+                    const auto q50 = percentile(queue_latency_us, 50);
+                    const auto q95 = percentile(queue_latency_us, 95);
+                    const auto q99 = percentile(queue_latency_us, 99);
+                    const auto send50 = percentile(input_to_send_us, 50);
+                    const auto send95 = percentile(input_to_send_us, 95);
+                    const auto send99 = percentile(input_to_send_us, 99);
+                    const auto sctp95 = percentile(sctp_send_us, 95);
+                    KLOG("input", "timing focused=" << focused
+                         << " mouse_events=" << mouse_events
+                         << " mouse_packets=" << mouse_packets
+                         << " queue_to_pump_us_n=" << queue_latency_us.size()
+                         << " queue_to_pump_us_p50=" << q50
+                         << " queue_to_pump_us_p95=" << q95
+                         << " queue_to_pump_us_p99=" << q99
+                         << " input_to_send_us_n=" << input_to_send_us.size()
+                         << " input_to_send_us_p50=" << send50
+                         << " input_to_send_us_p95=" << send95
+                         << " input_to_send_us_p99=" << send99
+                         << " sctp_send_us_p95=" << sctp95
+                         << " queue_drops=" << queue_dropped);
+                    queue_latency_us.clear();
+                    input_to_send_us.clear();
+                    sctp_send_us.clear();
+                    mouse_events = 0;
+                    mouse_packets = 0;
+                    next_timing_report = now + seconds(1);
+                }
                 std::this_thread::sleep_for(milliseconds(10));
             }
         });
@@ -183,6 +270,7 @@ private:
     kobuz::net::SctpClient* sctp_ = nullptr;
     HWND window_ = nullptr;
     kobuz::input::RawInputSource raw_;
+    bool timing_enabled_ = false;
 };
 
 void help() {
@@ -196,6 +284,7 @@ void help() {
                  "  kobuz --play HANDOFF SEKUNDY [--free-tier]  strumien + okno D3D11VA\n"
                   "         Ctrl+G w oknie: overlay z zegarem, RESUME (1) i EXIT (2)\n"
                   "  kobuz --decode-test PLIK.264            dekod offline (libavcodec)\n"
+                  "  KOBUZ_INPUT_TIMING=1  opcjonalne pomiary QPC input/focus/video\n"
                  "  kobuz --help\n";
 }
 
@@ -709,6 +798,10 @@ int stream_session(const char* handoff_path, int seconds, const char* out_path,
     const auto start = std::chrono::steady_clock::now();
     auto next_report = start + std::chrono::seconds(1);
     std::uint64_t last_packets = 0;
+    std::uint64_t last_frames = 0;
+    std::uint64_t video_bytes_window = 0;
+    auto last_video_report = start;
+    const bool input_timing_enabled = std::getenv("KOBUZ_INPUT_TIMING") != nullptr;
     bool overlay_was_open = false;
     auto first_frame = std::chrono::steady_clock::time_point{};
     auto next_overlay = std::chrono::steady_clock::now();
@@ -716,7 +809,10 @@ int stream_session(const char* handoff_path, int seconds, const char* out_path,
     while (std::chrono::steady_clock::now() - start < std::chrono::seconds(seconds)
            && !exit_from_overlay) {
         auto datagram = video_socket.receive(error);
-        if (datagram) video.push(datagram->bytes);
+        if (datagram) {
+            if (input_timing_enabled) video_bytes_window += datagram->bytes.size();
+            video.push(datagram->bytes);
+        }
         else std::this_thread::sleep_for(std::chrono::milliseconds(1));
         if (video.frames() > 0 && first_frame.time_since_epoch().count() == 0) {
             first_frame = std::chrono::steady_clock::now();
@@ -775,6 +871,7 @@ int stream_session(const char* handoff_path, int seconds, const char* out_path,
         // gdy z bundle nie przyszła żadna nowa klatka.
         sctp.poll();
         if (std::chrono::steady_clock::now() >= next_report) {
+            const auto report_time = std::chrono::steady_clock::now();
             next_report += std::chrono::seconds(1);
             std::cout << "stats packets=" << video.packets() << " auth=" << video.authenticated()
                       << " rejected=" << video.rejected() << " frames=" << video.frames()
@@ -794,6 +891,27 @@ int stream_session(const char* handoff_path, int seconds, const char* out_path,
                           << " preroll=" << audio_stats.preroll_ms << " ms"
                           << " jitter=" << audio_stats.jitter_target_ms << " ms"
                           << " underruns=" << audio_stats.underruns << '\n';
+            }
+            if (input_timing_enabled) {
+                const double elapsed_ms = std::chrono::duration<double, std::milli>(
+                    report_time - last_video_report).count();
+                const double rx_kbps = elapsed_ms > 0
+                    ? static_cast<double>(video_bytes_window) * 8.0 / elapsed_ms : 0.0;
+                const double frames_per_second = elapsed_ms > 0
+                    ? static_cast<double>(video.frames() - last_frames) * 1000.0 / elapsed_ms : 0.0;
+                const HWND foreground = GetForegroundWindow();
+                KLOG("video", "focus_stats focused="
+                     << (player && foreground == static_cast<HWND>(player->native_window()))
+                     << " foreground=0x" << std::hex
+                     << reinterpret_cast<std::uintptr_t>(foreground) << std::dec
+                     << " rx_kbps=" << rx_kbps
+                     << " frames_per_second=" << frames_per_second
+                     << " packets=" << video.packets()
+                     << " authenticated=" << video.authenticated()
+                     << " rejected=" << video.rejected());
+                video_bytes_window = 0;
+                last_frames = video.frames();
+                last_video_report = report_time;
             }
             last_packets = video.packets();
         }

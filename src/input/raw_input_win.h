@@ -22,6 +22,7 @@ struct RawEvent {
     std::int32_t a = 0;   // MouseMove: dx, MouseButton: index, Key: VK
     std::int32_t b = 0;    // MouseMove: dy, MouseWheel: dy
     std::int32_t down = 0; // MouseButton/Key: 1=naciśnięcie
+    std::uint64_t qpc_ticks = 0;
 };
 
 class RawInputSource {
@@ -37,13 +38,18 @@ public:
     // dostarcza też zdarzenia z innych okien — musimy je odfiltrować).
     std::vector<RawEvent> poll(bool focused);
     void push_raw(RawEvent event);  // używane przez wndproc wątku
+    std::uint64_t dropped_events() const noexcept {
+        return dropped_events_.load(std::memory_order_relaxed);
+    }
 
 private:
     std::atomic<bool> stopping_{false};
+    std::atomic<std::uint64_t> dropped_events_{0};
     std::thread worker_;
     std::mutex mutex_;
     std::deque<RawEvent> queue_;
     HWND stream_window_ = nullptr;
+    bool timing_enabled_ = false;
 };
 
 }  // namespace kobuz::input

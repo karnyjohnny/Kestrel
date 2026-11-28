@@ -1,5 +1,7 @@
 #include "input/raw_input_win.h"
 
+#include <cstdlib>
+
 namespace kobuz::input {
 namespace {
 
@@ -81,6 +83,7 @@ LRESULT CALLBACK raw_wnd_proc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lpa
 bool RawInputSource::start(HWND stream_window) {
     stream_window_ = stream_window;
     stopping_.store(false);
+    timing_enabled_ = std::getenv("KOBUZ_INPUT_TIMING") != nullptr;
     g_source = this;
     worker_ = std::thread([this]() {
         WNDCLASSW wc{};
@@ -111,8 +114,17 @@ bool RawInputSource::start(HWND stream_window) {
 }
 
 void RawInputSource::push_raw(RawEvent event) {
+    if (timing_enabled_) {
+        LARGE_INTEGER timestamp{};
+        QueryPerformanceCounter(&timestamp);
+        event.qpc_ticks = static_cast<std::uint64_t>(timestamp.QuadPart);
+    }
     std::lock_guard<std::mutex> lock(mutex_);
-    if (queue_.size() < 512) queue_.push_back(event);
+    if (queue_.size() < 512) {
+        queue_.push_back(event);
+    } else if (timing_enabled_) {
+        dropped_events_.fetch_add(1, std::memory_order_relaxed);
+    }
 }
 
 std::vector<RawEvent> RawInputSource::poll(bool focused) {

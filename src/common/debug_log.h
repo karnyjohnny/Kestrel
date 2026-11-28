@@ -6,6 +6,7 @@
 #include <chrono>
 #include <cstdint>
 #include <memory>
+#include <mutex>
 #include <sstream>
 #include <string>
 #include <string_view>
@@ -25,6 +26,7 @@ public:
 private:
     struct Impl;
     std::unique_ptr<Impl> impl_;
+    std::mutex mutex_;
     std::chrono::steady_clock::time_point origin_;
     std::chrono::steady_clock::time_point last_;
     static DebugLog* instance_;
