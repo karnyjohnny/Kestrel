@@ -137,6 +137,31 @@ fokusu / priorytecie wątków ipracy  w tle. Zaproponuj mierzalny eksperyment:
 `GetForegroundWindow`, `SetPriorityClass`, MMCSS, priorytet wątku audio/input,
 oraz logowanie spadków bitrate'u i `Present()` przy `WM_KILLFOCUS`.
 
+## TEST A2 — telemetria QPC inputu (`captures/test_A2_timing`, 2026-11-28)
+`rc=0`, 69 392/69 392 wideo, 36 158/36 158 audio, `decerr=0`,
+`underruns=51`, `live_input=3165`. Zmienna `KOBUZ_INPUT_TIMING=1`.
+
+Kluczowe linie z `kobuz_debug/input.log` (przykłady, focus=1 cały czas):
+```
+mouse_events=432 mouse_packets=43 queue_to_pump_us_p50=18552 p95=21056 p99=23076
+                                 input_to_send_us_p50=19399 p95=21132 p99=23459
+                                 sctp_send_us_p95=19 queue_drops=0
+mouse_events=222 mouse_packets=25 queue_to_pump_us_p50=19066 p95=22325
+                                 input_to_send_us_p50=19596 p95=21929
+mouse_events=198 mouse_packets=22 sctp_send_us_p95=165
+```
+Wniosek: **wąskie gardło jest przed SCTP**. `sctp_->send()` trwa ~20–165 µs,
+ale od zdarzenia Raw Input do przetworzenia w wątku głównym mija ~19 ms
+(p50), p95 ~21–24 ms. Wysyłanie ruchu odbywa się ~43 paczkami/s, nie
+125/s jak zakłada koalescencja 8 ms — wątek główny jest zajęty
+dekodowaniem/prezentacją i budzi się rzadziej. `queue_drops=0`, więc
+kolejka Raw Input się nie przepełnia.
+
+Porównanie z testem A: 6 dyskretnych skoków na przesunięcie z lewej na
+prawą jest zgodne z paczkami co ~20–25 ms. Naprawa powinna celować w
+odciążenie wątku głównego albo w przesunięcie obsługi inputu do
+własnego wątku z wyższym priorytetem (MMCSS/THREAD_PRIORITY), nie w SCTP.
+
 ## Twarde zasady
 - Nie cofaj commitów ani nie wprowadzaj poprawek „na ślepo" — użytkownik
   wyraźnie powiedział: nie naprawiać do zrzutów.
