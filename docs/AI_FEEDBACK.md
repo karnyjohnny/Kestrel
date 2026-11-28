@@ -88,6 +88,27 @@ precyzją niż 6 cyfr oraz zrzut stanu AU/pierwszej klatki), który pozwoli
 połączyć konkretny glitch z konkretnym etapem potoku. Nie wprowadzaj kolejnej
 zmiany renderera bez takiego dowodu.
 
+## TEST A — czysty test 240 s (`captures/clean_retest`, 2026-11-28)
+Wyniki: `rc=0`, 100 514/100 514 wideo, 14 215 AU, 0 odrzuconych;
+audio 48 120/48 120 SRTP, 48 118 Opus, `decerr=0`, `drop=586`,
+`underruns=83` (~21/min), `preroll=80 ms`; `live_input` wzrosło do 14 277
+(fokus był, input dotarł). Bez żadnych zmiennych `KOBUZ_*`.
+
+Ocena użytkownika (TEST A):
+- ekran launchera: tekst czytelny, **bez wyraźnych artefaktów**;
+- wejście do świata: **żadnych glitchy**, grafika dobra;
+- dźwięk: jest i jest **czysty**, timing prawidłowy;
+- **input: kursora na streamie skacze**. Przesunięcie kursora lokalnego
+  z lewej strony ekranu na prawą daje ok. **6 dyskretnych skoków** kursora
+  w grze. Wrażenie: „jakby skrypt robił natychmiastowy move x i y",
+  nie płynny ruch. Kursor lokalny działa idealnie płynnie.
+
+Wniosek: glitchy obrazu z wczesnego `Present()` są rozwiązane przez jego
+wyłączenie; pozostaje wyraźny problem **granularności inputu** — priorytet
+dla modelu. Nie zakładaj, że wina jest w Serwerze: porównaj tor
+`Raw Input → pending_dx/dy → flush 8 ms → SCTP (SID 6, PPID 53, TTL 300)`
+z wymiarem „6 skoków na pełne przesunięcie ekranu".
+
 ## Twarde zasady
 - Nie cofaj commitów ani nie wprowadzaj poprawek „na ślepo" — użytkownik
   wyraźnie powiedział: nie naprawiać do zrzutów.
