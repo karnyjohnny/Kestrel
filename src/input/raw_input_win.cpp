@@ -1,6 +1,7 @@
 #include "input/raw_input_win.h"
 
 #include <cstdlib>
+#include <cstring>
 
 namespace kobuz::input {
 namespace {
@@ -86,6 +87,12 @@ bool RawInputSource::start(HWND stream_window) {
     timing_enabled_ = std::getenv("KOBUZ_INPUT_TIMING") != nullptr;
     g_source = this;
     worker_ = std::thread([this]() {
+        const bool priority_opt_out =
+            std::getenv("KOBUZ_THREAD_PRIORITY") != nullptr &&
+            std::strcmp(std::getenv("KOBUZ_THREAD_PRIORITY"), "0") == 0;
+        if (!priority_opt_out) {
+            SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+        }
         WNDCLASSW wc{};
         wc.lpfnWndProc = raw_wnd_proc;
         wc.hInstance = GetModuleHandleW(nullptr);
@@ -106,7 +113,7 @@ bool RawInputSource::start(HWND stream_window) {
                 TranslateMessage(&message);
                 DispatchMessageW(&message);
             }
-            Sleep(2);
+            Sleep(1);
         }
         DestroyWindow(hwnd);
     });

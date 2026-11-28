@@ -22,6 +22,27 @@ kursor z lewej strony ekranu na prawą tak samo jak w teście A.
 Zapisz: liczbę skoków kursora (A było ~6), `live_input` z logu co 1 s,
 czy był glitch na starcie i czy dźwięk pozostał czysty.
 
+## 1B. Test priorytetów i 4 ms flush (nowa zmiana)
+Uruchom dwa identyczne kroki po 180 s:
+
+```powershell
+$env:KOBUZ_INPUT_TIMING="1"
+powershell -NoProfile -ExecutionPolicy Bypass -File tools\run_session.ps1 `
+  -Client kobuz -Seconds 180 -OutDir captures\test_priority_4ms -Play -MaxAttempts 12
+Remove-Item Env:KOBUZ_THREAD_PRIORITY
+Remove-Item Env:KOBUZ_INPUT_TIMING
+```
+
+W drugim przebiegu ustaw `$env:KOBUZ_THREAD_PRIORITY="0"` i zachowaj
+`KOBUZ_INPUT_TIMING=1`, porównaj `kobuz_debug/input.log`:
+- p95/p99/max `queue_to_pump_us`,
+- p95/p99/max `input_to_send_us`,
+- `mouse_packets/s`, `queue_drops`,
+- czy 6 skoków kursora zanika,
+- czy p95 FPS/prezentacji i jitter obrazu nie pogorszyly się.
+
+Nie ustawiaj `TIME_CRITICAL` ani procesu na `HIGH_PRIORITY_CLASS`.
+
 ## 2. Test B2 — referencyjny input natywnego GFN
 ```powershell
 # Uruchom GeForce NOW normalnie (bez naszego automatu).

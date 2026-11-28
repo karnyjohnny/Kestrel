@@ -65,6 +65,21 @@ public:
         raw_.start(window_);
         worker_ = std::thread([this]() {
             using namespace std::chrono;
+            const char* priority_env = std::getenv("KOBUZ_THREAD_PRIORITY");
+            const bool priority_opt_out =
+                priority_env != nullptr && std::string(priority_env) == "0";
+            if (!priority_opt_out) {
+                SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+            }
+            const char* flush_env = std::getenv("KOBUZ_MOUSE_FLUSH_MS");
+            int flush_ms = 4;
+            if (flush_env != nullptr) {
+                try {
+                    flush_ms = std::clamp(std::stoi(flush_env), 1, 16);
+                } catch (...) {
+                    flush_ms = 4;
+                }
+            }
             LARGE_INTEGER qpc_frequency{};
             if (timing_enabled_) QueryPerformanceFrequency(&qpc_frequency);
             const auto qpc_now = []() {
@@ -94,13 +109,20 @@ public:
             std::vector<std::uint64_t> queue_latency_us;
             std::vector<std::uint64_t> input_to_send_us;
             std::vector<std::uint64_t> sctp_send_us;
+            std::uint64_t queue_latency_us_max = 0;
+            std::uint64_t input_to_send_us_max = 0;
+            std::uint64_t sctp_send_us_max = 0;
             std::uint64_t mouse_events = 0;
             std::uint64_t mouse_packets = 0;
             std::uint64_t last_dropped_events = 0;
             // Koalescencja ruchu myszy: Raw Input potrafi wygenerować >200
             // zdarzeń/s. Wysyłanie każdego osobnym pakietem SCTP zatykało
             // kolejkę i serwer zamykał DTLS close_notify (~3306 zdarzeń).
-            // 8 ms = max ~125 paczek/s; 16 ms było za szarpane w odczuciu gracza.
+            // 4 ms jest domyślnym kompromisem: ~250 paczek/s przy pełnym ruchu,
+            // ale niższa opóźnionosc niż dawnych 8–10 ms.
+            // KOBUZ_MOUSE_FLUSH_MS może zacieśnić zakres do 1–16 ms w diagnostyce.
+            KLOG("input", "pump_start flush_ms=" << flush_ms
+                 << " priority=" << (priority_opt_out ? "normal" : "above_normal"));
             auto flush_mouse = [&]() {
                 if (!sctp_ || (pending_dx == 0 && pending_dy == 0)) return;
                 std::int32_t dx = pending_dx, dy = pending_dy;
@@ -114,11 +136,15 @@ public:
                         x, y, kobuz::input::now_us());
                     const auto send_begin = timing_enabled_ ? qpc_now() : 0;
                     if (timing_enabled_ && first_pending_qpc != 0) {
-                        input_to_send_us.push_back(qpc_to_us(send_begin - first_pending_qpc));
+                        const auto latency = qpc_to_us(send_begin - first_pending_qpc);
+                        input_to_send_us.push_back(latency);
+                        input_to_send_us_max = std::max(input_to_send_us_max, latency);
                     }
                     sctp_->send(6, 53, message.bytes, true, 300);  // PR-SCTP TTL
                     if (timing_enabled_) {
-                        sctp_send_us.push_back(qpc_to_us(qpc_now() - send_begin));
+                        const auto latency = qpc_to_us(qpc_now() - send_begin);
+                        sctp_send_us.push_back(latency);
+                        sctp_send_us_max = std::max(sctp_send_us_max, latency);
                     }
                     if (timing_enabled_) ++mouse_packets;
                     dx -= x;
@@ -168,7 +194,9 @@ public:
                             ++mouse_events;
                             if (event.qpc_ticks != 0) {
                                 const auto processed = qpc_now();
-                                queue_latency_us.push_back(qpc_to_us(processed - event.qpc_ticks));
+                                const auto latency = qpc_to_us(processed - event.qpc_ticks);
+                                queue_latency_us.push_back(latency);
+                                queue_latency_us_max = std::max(queue_latency_us_max, latency);
                                 if (first_pending_qpc == 0) first_pending_qpc = event.qpc_ticks;
                             }
                         }
@@ -203,7 +231,7 @@ public:
                 }
                 if (now >= next_mouse_flush) {
                     flush_mouse();
-                    next_mouse_flush = now + std::chrono::milliseconds(8);
+                    next_mouse_flush = now + std::chrono::milliseconds(flush_ms);
                 }
                 if (now >= keepalive && sctp_) {
                     const auto message = kobuz::input::control_keepalive(0);
@@ -235,20 +263,26 @@ public:
                          << " queue_to_pump_us_p50=" << q50
                          << " queue_to_pump_us_p95=" << q95
                          << " queue_to_pump_us_p99=" << q99
+                         << " queue_to_pump_us_max=" << queue_latency_us_max
                          << " input_to_send_us_n=" << input_to_send_us.size()
                          << " input_to_send_us_p50=" << send50
                          << " input_to_send_us_p95=" << send95
                          << " input_to_send_us_p99=" << send99
+                         << " input_to_send_us_max=" << input_to_send_us_max
                          << " sctp_send_us_p95=" << sctp95
+                         << " sctp_send_us_max=" << sctp_send_us_max
                          << " queue_drops=" << queue_dropped);
                     queue_latency_us.clear();
                     input_to_send_us.clear();
                     sctp_send_us.clear();
+                    queue_latency_us_max = 0;
+                    input_to_send_us_max = 0;
+                    sctp_send_us_max = 0;
                     mouse_events = 0;
                     mouse_packets = 0;
                     next_timing_report = now + seconds(1);
                 }
-                std::this_thread::sleep_for(milliseconds(10));
+                std::this_thread::sleep_for(milliseconds(2));
             }
         });
     }
@@ -285,6 +319,8 @@ void help() {
                   "         Ctrl+G w oknie: overlay z zegarem, RESUME (1) i EXIT (2)\n"
                   "  kobuz --decode-test PLIK.264            dekod offline (libavcodec)\n"
                   "  KOBUZ_INPUT_TIMING=1  opcjonalne pomiary QPC input/focus/video\n"
+                 "  KOBUZ_MOUSE_FLUSH_MS=N  testowy flush myszy 1-16 ms (domyslnie 4)\n"
+                 "  KOBUZ_THREAD_PRIORITY=0  wylacza podniesienie priorytetow watkow\n"
                  "  kobuz --help\n";
 }
 
@@ -806,6 +842,14 @@ int stream_session(const char* handoff_path, int seconds, const char* out_path,
     auto first_frame = std::chrono::steady_clock::time_point{};
     auto next_overlay = std::chrono::steady_clock::now();
     bool exit_from_overlay = false;
+    const char* priority_env = std::getenv("KOBUZ_THREAD_PRIORITY");
+    const bool main_priority_opt_out =
+        priority_env != nullptr && std::string(priority_env) == "0";
+    if (!main_priority_opt_out) {
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+    }
+    KLOG("lifecycle", "receive_thread_priority="
+         << (main_priority_opt_out ? "normal" : "above_normal"));
     while (std::chrono::steady_clock::now() - start < std::chrono::seconds(seconds)
            && !exit_from_overlay) {
         auto datagram = video_socket.receive(error);
@@ -915,6 +959,9 @@ int stream_session(const char* handoff_path, int seconds, const char* out_path,
             }
             last_packets = video.packets();
         }
+    }
+    if (!main_priority_opt_out) {
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_NORMAL);
     }
     if (player) player->drain();
     std::cout << "Podsumowanie: " << video.packets() << " pakietow, "

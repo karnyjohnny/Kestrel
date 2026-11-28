@@ -1,5 +1,38 @@
 # Zmiany AI
 
+## 2026-11-28 — niezalezny, szybszy tor inputu i priorytety watkow na N3350
+
+**Problem:** test A2 z KOBUZ_INPUT_TIMING pokazal p50 ~19 ms i p95
+~21–24 ms od WM_INPUT do przetworzenia w InputPump. SCTP send trwal
+tylko ~20–165 us, wiec 8 ms koalescencja i 10 ms sleep nie byly jedynym
+bottleneckiem. Twardy priorytet w procesie nie byl ustawiany, a dwa watki
+odpowiedzialne za WM_INPUT i kolejkowanie myszy konkurly o czas z
+wątkiem odbioru/prezentacji.
+
+**Zmiana:**
+- watek message-only Raw Input: sleep 1 ms zamiast 2 ms;
+- InputPump: sleep 2 ms zamiast 10 ms;
+- domyslna koalescencja myszy: 4 ms zamiast 8 ms;
+- `KOBUZ_MOUSE_FLUSH_MS=1..16` pozostaje testowym wariantem diagnostycznym;
+- Raw Input, InputPump i glownego watek odbioru/prezentacji: priorytet
+  `THREAD_PRIORITY_ABOVE_NORMAL`; nie ustawiamy `TIME_CRITICAL`, ani
+  `REALTIME_PRIORITY`, ani twardego affinity procesow;
+- loguje domyslny flush, priorytet i p50/p95/p99/max dla WM_INPUT,
+  input→send i czasu SCTP;
+- `KOBUZ_THREAD_PRIORITY=0` pozwala natychmiast wrocic do normalnych
+  priorytetow w porownawczym test live.
+
+**Cel N3350:** zmniejszyc queue_to_pump z ~19–24 ms do zakresu blizszego
+4–8 ms i pozostawic SCTP jako niewielka, krotka operacje. Nie jest to
+zmiana SRTP, KMI, KDF, IV ani dekodowania; nie zmieniono profilu SCTP.
+
+**Weryfikacja:** do wykonania lokalnie w tym environment: build i testy
+C11. Na N3350 trzeba przeprowadzic live test z `KOBUZ_INPUT_TIMING=1`,
+normalny ruch myszy i wariant `KOBUZ_THREAD_PRIORITY=0`, porownujac
+`queue_to_pump_us_p95/p99/max`, `mouse_packets/s`, `queue_drops`,
+FPS i jitter obrazu w tle. Kryterium poczatkowe: p95 mouse-to-SCTP
+ponizej 8 ms i p99 ponizej 16 ms bez wzrostu SCTP close_notify/drop.
+
 ## 2026-11-28 — diagnostyka inputu i pracy po utracie fokusu
 
 **Problem:** test A pokazał skokowy kursor, a test C pokazał utrzymanie
