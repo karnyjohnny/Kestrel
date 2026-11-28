@@ -1,0 +1,965 @@
+// kobuz — natywny klient NVST (port koncepcyjny OpenNOW na C++20/Win32).
+// Obecnie M1: narzedzia i konfiguracja. Kolejne kamienie milowe dodaja
+// sygnalizacje, transport, media i wejscie.
+#include "common/bytes.h"
+#include "common/debug_log.h"
+#include "common/json.h"
+#include "control/rtsp.h"
+#include "control/sdp.h"
+#include "input/nvst_input.h"
+#include "input/raw_input_win.h"
+#include "media/d3d11_player.h"
+#include "media/h264_decoder.h"
+#include "media/srtp.h"
+#include "media/video_rx.h"
+#include "media/wire.h"
+#include "net/dtls_client.h"
+#include "net/sctp_client.h"
+#include "net/stun.h"
+#include "net/udp_socket.h"
+#include "selftest.h"
+#include "session/config.h"
+#include "session/handoff.h"
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <chrono>
+#include <deque>
+#include <fstream>
+#include <functional>
+#include <sstream>
+#include <iostream>
+#include <iterator>
+#include <random>
+#include <string>
+#include <thread>
+#include <string_view>
+#include <vector>
+
+namespace {
+
+std::atomic<std::uint64_t> g_live_input_events{0};
+
+// Wątek utrzymujący input: keepalive 0x0200 / 3 s, jiggle 1px / 2 s
+// i symulowane kliknięcie / 5 s. Wzorzec z N3350Now (anti-AFK), działa
+// niezależnie od focusu okna.
+class InputPump {
+public:
+    void start(kobuz::net::SctpClient* sctp, void* stream_window) {
+        sctp_ = sctp;
+        window_ = static_cast<HWND>(stream_window);
+        raw_.start(window_);
+        worker_ = std::thread([this]() {
+            using namespace std::chrono;
+            auto keepalive = steady_clock::now() + seconds(3);
+            auto jiggle = steady_clock::now() + seconds(2);
+            auto click = steady_clock::now() + seconds(5);
+            std::uint16_t modifiers = 0;
+            std::int32_t pending_dx = 0, pending_dy = 0;
+            auto next_mouse_flush = steady_clock::now();
+            // Koalescencja ruchu myszy: Raw Input potrafi wygenerować >200
+            // zdarzeń/s. Wysyłanie każdego osobnym pakietem SCTP zatykało
+            // kolejkę i serwer zamykał DTLS close_notify (~3306 zdarzeń).
+            // 8 ms = max ~125 paczek/s; 16 ms było za szarpane w odczuciu gracza.
+            auto flush_mouse = [&]() {
+                if (!sctp_ || (pending_dx == 0 && pending_dy == 0)) return;
+                std::int32_t dx = pending_dx, dy = pending_dy;
+                pending_dx = pending_dy = 0;
+                while (dx != 0 || dy != 0) {
+                    const auto x = static_cast<std::int16_t>(
+                        std::clamp<std::int32_t>(dx, -32768, 32767));
+                    const auto y = static_cast<std::int16_t>(
+                        std::clamp<std::int32_t>(dy, -32768, 32767));
+                    const auto message = kobuz::input::mouse_relative(
+                        x, y, kobuz::input::now_us());
+                    sctp_->send(6, 53, message.bytes, true, 300);  // PR-SCTP TTL
+                    dx -= x;
+                    dy -= y;
+                }
+            };
+            while (!stop_.load()) {
+                const auto now = steady_clock::now();
+                // Prawdziwy input: tylko gdy okno strumienia jest na fokusie.
+                const bool focused = window_ != nullptr && GetForegroundWindow() == window_;
+                for (const auto& event : raw_.poll(focused)) {
+                    ++g_live_input_events;
+                    const auto stamp = kobuz::input::now_us();
+                    if (event.kind == kobuz::input::RawEvent::Kind::MouseMove) {
+                        pending_dx += event.a;
+                        pending_dy += event.b;
+                    } else if (event.kind == kobuz::input::RawEvent::Kind::MouseButton) {
+                        flush_mouse();
+                        const auto message = kobuz::input::mouse_button(
+                            static_cast<std::uint8_t>(event.a), event.down != 0, stamp);
+                        sctp_->send(0, 53, message.bytes, false);
+                    } else if (event.kind == kobuz::input::RawEvent::Kind::MouseWheel) {
+                        flush_mouse();
+                        const auto message = kobuz::input::mouse_wheel(
+                            static_cast<std::int16_t>(event.a),
+                            static_cast<std::int16_t>(event.b), stamp);
+                        sctp_->send(0, 53, message.bytes, false);
+                    } else {
+                        flush_mouse();
+                        const auto vk = static_cast<std::uint16_t>(event.a);
+                        std::uint16_t bit = 0;
+                        if (vk == VK_LSHIFT || vk == VK_RSHIFT) bit = 0x01;
+                        else if (vk == VK_LCONTROL || vk == VK_RCONTROL) bit = 0x02;
+                        else if (vk == VK_LMENU || vk == VK_RMENU) bit = 0x04;
+                        else if (vk == VK_LWIN || vk == VK_RWIN) bit = 0x08;
+                        if (bit != 0) {
+                            if (event.down != 0) modifiers |= bit; else modifiers &= static_cast<std::uint16_t>(~bit);
+                        }
+                        const std::uint16_t mods = bit != 0 ? 0 : modifiers;
+                        const auto message = kobuz::input::key(vk, mods, event.down != 0, stamp);
+                        sctp_->send(0, 53, message.bytes, false);
+                    }
+                }
+                if (now >= next_mouse_flush) {
+                    flush_mouse();
+                    next_mouse_flush = now + std::chrono::milliseconds(8);
+                }
+                if (now >= keepalive && sctp_) {
+                    const auto message = kobuz::input::control_keepalive(0);
+                    sctp_->send(0, 53, message, false);
+                    keepalive = now + seconds(3);
+                }
+                if (now >= jiggle && sctp_) {
+                    const auto message = kobuz::input::mouse_relative(
+                        1, 0, kobuz::input::now_us());
+                    sctp_->send(6, 53, message.bytes, true, 300);
+                    jiggle = now + seconds(2);
+                }
+                if (now >= click && sctp_) {
+                    const auto stamp = kobuz::input::now_us();
+                    const auto down = kobuz::input::mouse_button(1, true, stamp);
+                    const auto up = kobuz::input::mouse_button(1, false, stamp);
+                    sctp_->send(0, 53, down.bytes, false);
+                    sctp_->send(0, 53, up.bytes, false);
+                    click = now + seconds(5);
+                }
+                std::this_thread::sleep_for(milliseconds(10));
+            }
+        });
+    }
+    ~InputPump() {
+        stop_.store(true);
+        raw_.stop();
+        if (worker_.joinable()) worker_.join();
+    }
+private:
+    std::atomic<bool> stop_{false};
+    std::thread worker_;
+    kobuz::net::SctpClient* sctp_ = nullptr;
+    HWND window_ = nullptr;
+    kobuz::input::RawInputSource raw_;
+};
+
+void help() {
+    std::cout << "kobuz 0.1 (M2 - sygnalizacja RTSPS)\n"
+                 "Uzycie:\n"
+                 "  kobuz --selftest            testy wire-formatow (bez sieci)\n"
+                 "  kobuz --handoff PLIK       wczytaj handoff.json i pokaz parametry\n"
+                 "  kobuz --signal-check PLIK  OPTIONS/DESCRIBE/SETUP/ANNOUNCE bez PLAY\n"
+                 "  kobuz --srtp-check HANDOFF CSV VIDEOLOG  odszyfruj pakiet ze zrzutu\n"
+                 "  kobuz --stream HANDOFF SEKUNDY PLIK.264  przechwyt wideo (bez renderera)\n"
+                 "  kobuz --play HANDOFF SEKUNDY           strumien + okno D3D11VA (zero-copy)\n"
+                  "  kobuz --decode-test PLIK.264            dekod offline (libavcodec)\n"
+                 "  kobuz --help\n";
+}
+
+// `rtsps://host:322` -> host, port; sciezka WS to zawsze /rtsp.
+bool split_endpoint(std::string_view url, std::string& host, std::uint16_t& port, bool& secure) {
+    secure = url.substr(0, 7) != "rtsp://";  // rtsp:// sluzy tylko do testow lokalnych
+    const std::size_t scheme = url.find("://");
+    if (scheme == std::string_view::npos) return false;
+    const std::size_t begin = scheme + 3;
+    const std::size_t colon = url.find(':', begin);
+    if (colon == std::string_view::npos) return false;
+    host = std::string(url.substr(begin, colon - begin));
+    std::size_t end = url.find('/', colon);
+    if (end == std::string_view::npos) end = url.size();
+    try {
+        port = static_cast<std::uint16_t>(std::stoul(std::string(url.substr(colon + 1, end - colon - 1))));
+    } catch (...) {
+        return false;
+    }
+    return !host.empty() && port != 0;
+}
+
+// OpenNOW generuje 4-znakowy ufrag i 22-znakowe haslo ICE. Rig wydaje sie
+// sprawdzac ksztalt (nasz 5-znakowy ufrag nie dostawal odpowiedzi STUN).
+std::string random_ice_token(std::size_t length) {
+    static constexpr char alphabet[] =
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+    static std::mt19937 generator(std::random_device{}());
+    std::uniform_int_distribution<std::size_t> pick(0, sizeof(alphabet) - 2);
+    std::string result;
+    result.reserve(length);
+    for (std::size_t i = 0; i < length; ++i) result.push_back(alphabet[pick(generator)]);
+    return result;
+}
+
+int stream_session(const char* handoff_path, int seconds, const char* out_path,
+                   bool with_player = false) {
+    kobuz::DebugLog debug("kobuz_debug");
+    KLOG("lifecycle", "probe_start cmd=kobuz --stream seconds=" << seconds);
+    kobuz::SessionConfig config;
+    std::string error;
+    if (!kobuz::load_handoff(handoff_path, config, error)) {
+        std::cerr << "Blad handoffu: " << error << '\n';
+        return 2;
+    }
+    std::string host;
+    std::uint16_t port = 0;
+    bool secure = true;
+    if (!split_endpoint(config.rtsps_endpoint, host, port, secure)) {
+        std::cerr << "Niepoprawny endpoint RTSPS: " << config.rtsps_endpoint << '\n';
+        return 2;
+    }
+
+    // 1. Material SRTP: klucz idzie w ANNOUNCE, salt = 8*00 || keyId.
+    const auto material = kobuz::media::generate_material();
+    const std::string key_hex = kobuz::media::material_to_key_hex(material);
+    if (std::all_of(key_hex.begin(), key_hex.end(), [](char c) { return c == '0'; })) {
+        std::cerr << "Nie udalo sie wygenerowac klucza SRTP\n";
+        return 2;
+    }
+    std::unique_ptr<kobuz::media::D3D11Player> player;
+    if (with_player) {
+        player = std::make_unique<kobuz::media::D3D11Player>();
+        if (!player->open(config.width, config.height, error)) {
+            std::cerr << "D3D11Player: " << error << '\n';
+            return 4;
+        }
+        std::cout << "D3D11VA: okno fullscreen, dekod zero-copy\n";
+    }
+    kobuz::media::VideoReceiver video([out_path, &player](std::uint32_t frame_index,
+                                                  std::span<const std::uint8_t> au) {
+        if (player) {
+            std::string render_error;
+            if (!player->push(au.data(), au.size(), render_error)) {
+                std::cerr << "D3D11VA: " << render_error << '\n';
+            }
+        } else {
+            static std::ofstream file;
+            if (!file.is_open()) file.open(out_path, std::ios::binary);
+            if (file) {
+                file.write(reinterpret_cast<const char*>(au.data()),
+                           static_cast<std::streamsize>(au.size()));
+                file.flush();
+            }
+        }
+        std::cout << "AU #" << frame_index << " " << au.size() << " B\n";
+    });
+    if (!video.set_material(material)) {
+        std::cerr << "Nie udalo sie ustawic materialu SRTP\n";
+        return 2;
+    }
+    std::cout << "Wygenerowano material SRTP (keyId=" << kobuz::media::material_key_id(material)
+              << "), klucz nie jest logowany\n";
+
+    // Tozsamosc DTLS musiistnieć przed ANNOUNCE - serwer pinuje nas po odcisku.
+    kobuz::net::DtlsClient dtls;
+    dtls.set_keylog("kobuz_debug/dtls_keys.txt");
+    std::string local_fingerprint;
+    if (!dtls.generate_identity(local_fingerprint, error)) {
+        std::cerr << "Certyfik DTLS: " << error << '\n';
+        return 2;
+    }
+    std::cout << "DTLS fingerprint: " << local_fingerprint << '\n';
+    KLOG("crypto", "local_identity fp_len=" << local_fingerprint.size());
+
+    // 2. Rezerwacja obu portow PRZED ANNOUNCE - tak jak w logach sondy.
+    kobuz::net::UdpSocket video_socket;
+    kobuz::net::UdpSocket bundle_socket;
+    if (!video_socket.reserve(config.mjolnir_port, error) ||
+        !bundle_socket.reserve(config.bundle_port, error)) {
+        std::cerr << "Rezerwacja UDP: " << error << '\n';
+        return 3;
+    }
+    std::cout << "UDP zarezerwowane: " << config.mjolnir_port << " (video), "
+              << config.bundle_port << " (bundle)\n";
+
+    // 3. Sygnalizacja.
+    kobuz::control::RtspClient rtsp(config.session_id);
+    if (!rtsp.connect(host, port, "/rtsp", error, secure)) {
+        std::cerr << "WSS: " << error << '\n';
+        return 3;
+    }
+    auto options = rtsp.options(config.rtsps_endpoint, error);
+    auto describe = rtsp.describe(config.rtsps_endpoint, error);
+    auto setup = rtsp.setup(config.rtsps_endpoint, "video/0/0",
+                            config.mjolnir_port, config.bundle_port, error);
+    KLOG("signaling", "OPTIONS status=" << options.status << " DESCRIBE status="
+         << describe.status << " sdp_bytes=" << describe.body.size()
+         << " SETUP status=" << setup.status);
+    if (options.status != 200 || describe.status != 200 || setup.status != 200) {
+        std::cerr << "Negocjacja nie udana: OPTIONS=" << options.status
+                  << " DESCRIBE=" << describe.status << " SETUP=" << setup.status
+                  << (error.empty() ? "" : " (" + error + ")") << '\n';
+        return 4;
+    }
+
+    std::string peer_ip = config.peer_ip;
+    std::uint16_t peer_port = config.peer_video_port;
+    const std::string transport = setup.header("Transport");
+    const std::size_t source = transport.find("source=");
+    if (source != std::string::npos) {
+        std::string ip = transport.substr(source + 7);
+        const std::size_t end = ip.find_first_of("; ");
+        if (end != std::string::npos) ip.resize(end);
+        if (!ip.empty()) peer_ip = ip;
+    }
+    const std::size_t server_port = transport.find("X-GS-ServerPort=");
+    if (server_port != std::string::npos) {
+        try {
+            peer_port = static_cast<std::uint16_t>(
+                std::stoul(transport.substr(server_port + 16)));
+        } catch (...) { /* zostaje wartosc z konfiguracji */ }
+    }
+    if (peer_ip.empty()) {
+        std::cerr << "Nie wyznaczono peer IP z SETUP (Transport: " << transport << ")\n";
+        return 4;
+    }
+    // Adres peerow sprawdzamy juz teraz; wysylania STUN na tej nodze nie
+    // wymagano w logach sondy (pierwszy datagram mjolnir to od razu RTP).
+    const auto peer = kobuz::net::endpoint(peer_ip, peer_port, error);
+    (void)peer;
+    std::cout << "Peer wideo: " << peer_ip << ':' << peer_port << '\n';
+
+    kobuz::sdp::AnnounceInput announce;
+    announce.width = config.width;
+    announce.height = config.height;
+    announce.fps = config.fps;
+    announce.bitrate_kbps = config.max_bitrate_kbps;
+    announce.packet_size = static_cast<std::uint32_t>(config.packet_size);
+    announce.local_address = config.local_address;
+    announce.client_bundle_port = config.bundle_port;
+    announce.ice_ufrag = random_ice_token(4);
+    announce.ice_password = random_ice_token(22);
+    announce.dtls_fingerprint = local_fingerprint;
+    announce.encryption_key_hex = key_hex;
+    announce.encryption_key_id = kobuz::media::material_key_id(material);
+    // ANNOUNCE najpierw: dopiero po nim rig zaczyna odpowiadac na NATT
+    // (zmierzone w captures/kobuz_kat.pcapng: odpowiedzi ok. 1,5 s pozniej).
+    const auto announced = rtsp.announce(config.rtsps_endpoint,
+                                         kobuz::sdp::build_announce(announce), error);
+    if (announced.status != 200) {
+        std::cerr << "ANNOUNCE: " << announced.status << ' ' << error << '\n';
+        return 4;
+    }
+
+    // 3b. STUN/NATT na obu nogach - ciagly pump z czytaniem odpowiedzi.
+    // 3b. STUN/NATT na bundle: bramka wymagana przed PLAY (dane z live probe
+    // poprzedniego projektu: 7-8/16 odpowiedzi, potem DTLS 1.2).
+    kobuz::sdp::Attributes describe_attrs;
+    std::istringstream sdp_stream(describe.body);
+    std::string sdp_line;
+    while (std::getline(sdp_stream, sdp_line, '\n')) describe_attrs.add_line(sdp_line);
+    const auto remote_ufrag_attr = describe_attrs.get("x-nv-general.iceUserNameFragmentV2");
+    const auto remote_ufrag_v1 = describe_attrs.get("x-nv-general.iceUsernameFragment");
+    const auto remote_password_attr = describe_attrs.get("x-nv-general.icePasswordV2");
+    const auto bundle_port_attr = describe_attrs.get("x-nv-general.serverBundlePort");
+    const auto bundle_peer = kobuz::net::endpoint(peer_ip, config.peer_bundle_port, error);
+    int video_ok = 0;
+    int bundle_ok = 0;
+    bool saw_inbound_stun = false;  // bramka ClientHello (nvst.rs:8196)
+    std::function<void()> pump_tick = [] {};
+    // Wlasne odczytywanie gniazda bundle PO handshake. pump_tick() jest
+    // przekazywany tylko do dtls.handshake() - pozniej nikt juz nie czyta
+    // UDP, wiec INIT_ACK/COOKIE_ACK od serwera zostawaly w buforze systemu,
+    // a dtls.read_app() widzial pusta kolejke.
+    std::function<void()> drain_bundle = [] {};
+    // Udany bieg C11 (karnynow run 16) utrzymywal NATT + USE-CANDIDATE rowniez
+    // po dtls_ready (takt 100 ms). Probujemy nastepnego seatu bez tego nie
+    // dostawal odpowiedzi SCTP, wiec wysylamy keepalive tez po handshake.
+    std::function<void()> keepalive_tick = [] {};
+    int keepalive_counter = 0;
+    // rng MUSI zyc poza blokiem if - keepalive_tick przechowuje lame
+    // fresh_transaction, ktora ma do niego referencje. Use-after-free
+    // objawial sie crashem 0xC0000005 przy pierwszym keepalive po handshake.
+    std::mt19937 rng(std::random_device{}());
+    if (remote_password_attr && (remote_ufrag_attr || remote_ufrag_v1)) {
+        // C11 z PLAY 200: V1 ma pierwszenstwo przed V2 przy tworzeniu
+        // bundle username (kn_rtsp.c:933-958), a wideo dostaje wprost
+        // x-nv-ping-payload z SETUP (knvstd_main.c:11172-11174).
+        const std::string base = remote_ufrag_v1 && !remote_ufrag_v1->empty()
+            ? std::string(*remote_ufrag_v1) : std::string(*remote_ufrag_attr);
+        const std::string bundle_suffix =
+            bundle_port_attr ? std::string(*bundle_port_attr) : std::string("47999");
+        const std::string bundle_ufrag = base + bundle_suffix;
+        std::string video_ufrag = rtsp.ping_payload();
+        if (video_ufrag.empty()) video_ufrag = "PING";
+        const std::string password(*remote_password_attr);
+        const kobuz::net::StunCredentials video_creds{
+            announce.ice_ufrag, announce.ice_password, video_ufrag, password};
+        const kobuz::net::StunCredentials bundle_creds{
+            announce.ice_ufrag, announce.ice_password, bundle_ufrag, password};
+        std::cout << "STUN video ufrag: " << video_ufrag << ", bundle ufrag: "
+                  << bundle_ufrag << '\n';
+        // Debug: dokladnie which credentials jechaly do STUN (lokalny plik,
+        // gitignored). Porownanie z telemetria dzialajacego probe rozstrzygnie,
+        // czy MESSAGE-INTEGRITY jest liczone wlasciwym haslem.
+        KLOG("transport", "ICE creds V1=" << (remote_ufrag_v1 ? *remote_ufrag_v1 : "<brak>")
+             << " V2=" << (remote_ufrag_attr ? *remote_ufrag_attr : "<brak>")
+             << " serverBundlePort=" << (bundle_port_attr ? *bundle_port_attr : "<brak>")
+             << " pingPayload=" << rtsp.ping_payload()
+             << " remotePwd=" << password
+             << " localUfrag=" << announce.ice_ufrag
+             << " localPwd=" << announce.ice_password);
+
+        auto fresh_transaction = [&rng]() {
+            std::array<std::uint8_t, 12> id{};
+            for (auto& byte : id) byte = static_cast<std::uint8_t>(rng() & 0xff);
+            return id;
+        };
+        // Odpowiedz STUN potrafi przyjsc 30-50 ms po zadaniu, wiec ID z
+        // biezacego 20 ms tyku to za malo - trzymamy ostatnie ~6 s (300 ID).
+        std::deque<std::array<std::uint8_t, 12>> recent_video_ids;
+        std::deque<std::array<std::uint8_t, 12>> recent_bundle_ids;
+        auto matches = [](const std::deque<std::array<std::uint8_t, 12>>& ids,
+                          const std::vector<std::uint8_t>& data) {
+            for (const auto& id : ids) {
+                std::string ignored;
+                if (kobuz::net::parse_binding_success(data, id, ignored)) return true;
+            }
+            return false;
+        };
+        // Wzorzec z captures/probe_handshake.pcapng (zmierzony timeline):
+        //   t=0.445 NatOnly, t=0.467 IceCheck (prio 6efffeff, losowy tie),
+        //   t=2.249 USE-CANDIDATE i ClientHello w tej samej milisekundzie.
+        // Poprzednia wersja czekala na Binding Success przed nominacja i przez
+        // to nigdy nie wysylala USE-CANDIDATE (video 0, bundle 0 odpowiedzi).
+        std::uint64_t tie_breaker = 0;
+        for (int i = 0; i < 8; ++i) tie_breaker = (tie_breaker << 8) | (rng() & 0xffu);
+        constexpr std::uint64_t ice_priority = 0x6efffeffull;
+        bool nominated_once = false;
+        int tick = 0;
+        // Jeden tik pumpy: 3x STUN + NATT / 20 ms, swiezy TID. Funkcja jest
+        // przekazywana rowniez do handshake DTLS, zeby pump trwal bez przerwy.
+        pump_tick = [&, fresh_transaction, matches, video_creds, bundle_creds,
+                     tie_breaker]() mutable {
+            ++tick;
+            for (int burst = 0; burst < 3; ++burst) {
+                const auto tx_video = fresh_transaction();
+                const auto tx_bundle = fresh_transaction();
+                recent_video_ids.push_back(tx_video);
+                recent_bundle_ids.push_back(tx_bundle);
+                if (recent_video_ids.size() > 300) recent_video_ids.pop_front();
+                if (recent_bundle_ids.size() > 300) recent_bundle_ids.pop_front();
+                (void)video_socket.send_to(peer,
+                    kobuz::net::build_binding_request(video_creds, tx_video,
+                        0x6e0001ffu, kobuz::net::StunMode::NatOnly, tie_breaker), error);
+                (void)bundle_socket.send_to(bundle_peer,
+                    kobuz::net::build_binding_request(bundle_creds, tx_bundle,
+                        0x6e0001ffu, kobuz::net::StunMode::NatOnly, tie_breaker), error);
+            }
+            // IceCheck: kilka pierwszych tikow, rowniez na nodze bundle.
+            if (tick <= 3) {
+                (void)bundle_socket.send_to(bundle_peer,
+                    kobuz::net::build_binding_request(bundle_creds, fresh_transaction(),
+                        ice_priority, kobuz::net::StunMode::IceCheck, tie_breaker), error);
+            }
+            for (int drain = 0; drain < 6; ++drain) {
+                if (auto datagram = video_socket.receive(error)) {
+                    if (matches(recent_video_ids, datagram->bytes)) ++video_ok;
+                }
+                if (auto datagram = bundle_socket.receive(error)) {
+                    const auto& bytes = datagram->bytes;
+                    // Demux: DTLS (20..63) do mbedTLS, STUN (cookie 0x2112a442)
+                    // do naszego parsera. Wczesniej DTLS byl tu odrzucany.
+                    if (!bytes.empty() && bytes[0] >= 20 && bytes[0] <= 63) {
+                        dtls.inject_datagram(bytes);
+                    } else if (bytes.size() >= 8 &&
+                               kobuz::bytes::be32(bytes.data() + 4) == 0x2112a442u) {
+                        saw_inbound_stun = true;  // rowniez check od riga
+                        KLOG("transport", "STUN RX type=0x"
+                             << std::hex << static_cast<unsigned>(bytes[0]) << static_cast<unsigned>(bytes[1])
+                             << std::dec << " len=" << bytes.size());
+                        if (matches(recent_bundle_ids, bytes)) ++bundle_ok;
+                    }
+                }
+            }
+            // Nominacja nie jest juz uzalezniona od odpowiedzi - rig moze nie
+            // odpowiadac na nasze checki, a mimo to wymagac USE-CANDIDATE przed
+            // wyslaniem SCTP INIT (timeline z probe).
+            if (tick >= 5 && tick % 5 == 0) {
+                if (!nominated_once) {
+                    nominated_once = true;
+                    std::cout << "ICE: wysylam USE-CANDIDATE (bez warunku na odpowiedz)\n";
+                }
+                (void)bundle_socket.send_to(bundle_peer,
+                    kobuz::net::build_binding_request(bundle_creds, fresh_transaction(),
+                        ice_priority, kobuz::net::StunMode::Nominated, tie_breaker), error);
+            }
+        };
+        drain_bundle = [&]() {
+            std::string drain_error;
+            for (int i = 0; i < 16; ++i) {
+                auto datagram = bundle_socket.receive(drain_error);
+                if (!datagram) break;
+                const auto& bytes = datagram->bytes;
+                if (!bytes.empty() && bytes[0] >= 20 && bytes[0] <= 63) {
+                    dtls.inject_datagram(bytes);
+                }
+            }
+        };
+        keepalive_tick = [&, video_creds, bundle_creds, tie_breaker, fresh_transaction]() {
+            (void)video_socket.send_to(peer,
+                kobuz::net::build_binding_request(video_creds, fresh_transaction(),
+                    0x6e0001ffu, kobuz::net::StunMode::NatOnly, tie_breaker), error);
+            (void)bundle_socket.send_to(bundle_peer,
+                kobuz::net::build_binding_request(bundle_creds, fresh_transaction(),
+                    ice_priority, kobuz::net::StunMode::Nominated, tie_breaker), error);
+        };
+        for (int attempt = 0; attempt < 100; ++attempt) {
+            pump_tick();
+            if (video_ok > 0 && bundle_ok > 0) break;
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        }
+        // RTSP.md: ClientHello jest gated na REAL inbound STUN. Jesli po
+        // pierwszych 5 s nic nie przyszlo, pompujemy dalej zamiast
+        // wysylac 17 retransmisji do riga, ktory nas jeszcze nie widzi.
+        for (int extra = 0; extra < 50 && !saw_inbound_stun; ++extra) {
+            pump_tick();
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        }
+        std::cout << "NATT video " << video_ok << ", bundle " << bundle_ok
+                  << " odpowiedzi, inbound_stun=" << saw_inbound_stun << '\n';
+        KLOG("transport", "NATT video_ok=" << video_ok << " bundle_ok=" << bundle_ok
+             << " inbound_stun=" << saw_inbound_stun
+             << " video_ufrag_len=" << video_ufrag.size()
+             << " bundle_ufrag_len=" << bundle_ufrag.size());
+    } else {
+        std::cout << "STUN: brak credentials w DESCRIBE, pomijam\n";
+    }
+
+    // 3c. DTLS nad bundle - bramka PLAY wymagana rowniez przez SCTP/DCEP.
+    const auto remote_fingerprint_attr =
+        describe_attrs.get("x-nv-general.dtlsFingerprintV2");
+    const std::string remote_fingerprint = remote_fingerprint_attr
+        ? std::string(*remote_fingerprint_attr) : std::string{};
+    KLOG("crypto", "DTLS handshake start");
+    if (!dtls.handshake(bundle_socket, bundle_peer, remote_fingerprint, error, pump_tick)) {
+        KLOG("crypto", "DTLS handshake FAIL error=" << error);
+        std::cerr << "DTLS: " << error << '\n';
+        return 4;
+    }
+    std::cout << "DTLS 1.2 handshake OK\n";
+    KLOG("crypto", "DTLS handshake OK");
+
+    // 3d. SCTP nad DTLS: 8 kanałów DCEP. Dokumenty (SCTP.md run 16) pokazują,
+    // że bez COMM_UP rig odmawia PLAY (400).
+    kobuz::net::SctpClient sctp;
+    if (!sctp.start(dtls, [](std::uint16_t sid, std::uint32_t ppid,
+                             std::span<const std::uint8_t> data) {
+            std::cout << "SCTP msg sid=" << sid << " ppid=" << ppid
+                      << " bytes=" << data.size() << '\n';
+        }, error)) {
+        std::cerr << "SCTP: " << error << '\n';
+        return 4;
+    }
+    sctp.poll();  // natychmiastowy flush INIT (bez czekania na 2-ms sleep)
+    // Oczekiwanie na COMM_UP zgodnie z D-t5 (max 2500 ms).
+    // Rust: Event::Connected -> start_sctp + TransportReady("sctp") natychmiast.
+    // Czekamy tylko krotki settle, nie na COMM_UP (ktory moze przyjsc pozniej).
+    const auto sctp_deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(2500);
+    while (!sctp.connected() && std::chrono::steady_clock::now() < sctp_deadline) {
+        // Krytyczne: bez tego INIT_ACK zostaje w buforze UDP i SCTP nigdy
+        // nie przechodzi w COMM_UP.
+        drain_bundle();
+        if (++keepalive_counter % 50 == 0) keepalive_tick();
+        if (auto app = dtls.read_app(error)) sctp.inject(*app);
+        // poll() rowniez oproznia kolejke TX (INIT) - musi byc w kazdej
+        // iteracji, nie tylko gdy przyszly dane RX.
+        sctp.poll();
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+    drain_bundle();
+    if (auto app = dtls.read_app(error)) sctp.inject(*app);
+    sctp.poll();
+    std::cout << "SCTP " << (sctp.connected() ? "UP (8 kanałów DCEP)" : "nie ustanowiony") << '\n';
+    KLOG("recovery", "SCTP connected=" << sctp.connected());
+
+    kobuz::control::RtspResponse play;
+    for (int attempt = 1; attempt <= 4; ++attempt) {
+        play = rtsp.play(config.rtsps_endpoint, error);
+        KLOG("signaling", "PLAY attempt=" << attempt << " status=" << play.status
+             << " reason=" << play.reason);
+        std::cout << "PLAY proba " << attempt << ": " << play.status << ' ' << play.reason << '\n';
+        if (play.status == 200) break;
+        // Nie czekamy w ciemno - SCTP moze dostac COMM_UP dopiero po
+        // INIT_ACK/COOKIE_ACK, ktore musimy wyczytac z gniazda bundle.
+        for (int wait = 0; wait < 100 && play.status != 200; ++wait) {
+            drain_bundle();
+            auto app = dtls.read_app(error);
+            if (app) { sctp.inject(*app); sctp.poll(); }
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        }
+    }
+    if (play.status != 200) {
+        std::cerr << "PLAY nie udany: " << play.status << ' ' << error << '\n';
+        return 4;
+    }
+    std::cout << "PLAY 200 — odbieram wideo\n";
+
+    // Aktywacja inputu (8 komunikatow na SID 0, PPID 53) i anti-AFK.
+    const auto activation = kobuz::input::activation_chain(kobuz::input::now_us());
+    for (const auto& message : activation) {
+        sctp.send(0, 53, message, false);
+    }
+    sctp.poll();
+    InputPump input_pump;
+    input_pump.start(&sctp, player ? player->native_window() : nullptr);
+    std::cout << "Input: aktywacja, Raw Input (live) + anti-AFK (jiggle 2 s, klik 5 s)\n";
+
+    // 4. Petla odbioru. Zadnego logowania kazdego pakietu.
+    const auto start = std::chrono::steady_clock::now();
+    auto next_report = start + std::chrono::seconds(1);
+    std::uint64_t last_packets = 0;
+    while (std::chrono::steady_clock::now() - start < std::chrono::seconds(seconds)) {
+        auto datagram = video_socket.receive(error);
+        if (datagram) video.push(datagram->bytes);
+        else std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        // Bundle: dane SCTP niosą feedback/aktywację inputu; bez nich
+        // serwer zatrzymuje wideo po początkowym burstcie.
+        drain_bundle();
+        if (++keepalive_counter % 50 == 0) keepalive_tick();
+        auto bundle_data = dtls.read_app(error);
+        if (bundle_data) {
+            KLOG("recovery", "SCTP APP RX bytes=" << bundle_data->size()
+                 << " first=" << (bundle_data->empty() ? 0u
+                                  : static_cast<unsigned>((*bundle_data)[0])));
+            sctp.inject(*bundle_data);
+        }
+        // poll() zawsze — wątek inputu może mieć pakiety w kolejce TX nawet
+        // gdy z bundle nie przyszła żadna nowa klatka.
+        sctp.poll();
+        if (std::chrono::steady_clock::now() >= next_report) {
+            next_report += std::chrono::seconds(1);
+            std::cout << "stats packets=" << video.packets() << " auth=" << video.authenticated()
+                      << " rejected=" << video.rejected() << " frames=" << video.frames()
+                      << " live_input=" << g_live_input_events.load()
+                      << " (+" << (video.packets() - last_packets) << "/s)\n";
+            last_packets = video.packets();
+        }
+    }
+    if (player) player->drain();
+    std::cout << "Podsumowanie: " << video.packets() << " pakietow, "
+              << video.authenticated() << " uwierzytelnionych, " << video.frames()
+              << " access unit, " << video.rejected() << " odrzuconych\n";
+    std::string teardown_error;
+    (void)rtsp.teardown(config.rtsps_endpoint, teardown_error);
+    return 0;
+}
+
+int srtp_check(const char* handoff_path, const char* udp_csv, const char* video_log) {
+    std::ifstream handoff(handoff_path, std::ios::binary);
+    std::string json_text((std::istreambuf_iterator<char>(handoff)),
+                          std::istreambuf_iterator<char>());
+    std::size_t pos = 0;
+    std::string key_hex;
+    std::string salt_hex;
+    while (pos < json_text.size()) {
+        std::size_t consumed = 0;
+        std::string error;
+        auto value = kobuz::json::parse_one(std::string_view(json_text).substr(pos), consumed, error);
+        if (!value || consumed == 0) break;
+        pos += consumed;
+        for (const auto& [name, child] : value->members()) {
+            if (name == "srtpAesKeyHex") key_hex = std::string(child.text());
+            if (name == "srtpSaltHex") salt_hex = std::string(child.text());
+        }
+    }
+    kobuz::media::SrtpMaterial material;
+    if (!kobuz::media::hex_to_material(key_hex, salt_hex, material)) {
+        std::cerr << "Brak klucza/soli SRTP w handoffie\n";
+        return 2;
+    }
+
+    std::ifstream csv(udp_csv, std::ios::binary);
+    std::string line;
+    std::vector<std::uint8_t> datagram;
+    while (std::getline(csv, line)) {
+        if (line.find(",mjolnir,UDP,") == std::string::npos) continue;
+        const std::size_t last_comma = line.rfind(',');
+        if (last_comma == std::string::npos) break;
+        auto decoded = kobuz::bytes::from_hex(std::string_view(line).substr(last_comma + 1));
+        if (decoded) datagram = std::move(*decoded);
+        break;
+    }
+    if (datagram.empty()) {
+        std::cerr << "Brak datagramu mjolnir w CSV\n";
+        return 2;
+    }
+
+    kobuz::media::SrtpReceiver receiver;
+    if (!receiver.set_material(material)) {
+        std::cerr << "Nie udalo sie ustawic klucza SRTP\n";
+        return 3;
+    }
+    auto plaintext = receiver.unprotect(datagram, false);  // CSV ma tylko 256 B, tagu nie ma
+    if (!plaintext) {
+        std::cerr << "fingerprint: " << receiver.key_fingerprint() << '\n';
+        std::cerr << "Odszyfrowanie nie powiodlo sie (bledy: " << receiver.failed_packets() << ")\n";
+        return 4;
+    }
+    const auto rtp = kobuz::wire::parse_rtp(*plaintext);
+    if (!rtp) {
+        std::cerr << "RTP po odszyfrowaniu jest niepoprawny\n";
+        return 4;
+    }
+    std::cout << "fingerprint: " << receiver.key_fingerprint() << '\n';
+    std::cout << "SRTP OK: " << datagram.size() << " B -> " << plaintext->size() << " B, PT="
+              << static_cast<int>(rtp->payload_type) << " seq=" << rtp->sequence
+              << " ts=" << rtp->timestamp << " ssrc=0x" << std::hex << rtp->ssrc << std::dec << '\n';
+    const std::size_t preview = std::min<std::size_t>(24, rtp->payload.size());
+    std::cout << "payload[0.." << preview << "]: "
+              << kobuz::bytes::to_hex(rtp->payload.first(preview)) << '\n';
+
+    // Porownanie z logiem sondy: 05_video... zapisuje ten sam prefix plaintextu.
+    std::ifstream video(video_log, std::ios::binary);
+    std::string video_line;
+    std::string expected_hex;
+    while (std::getline(video, video_line)) {
+        if (video_line.find("srtp_unprotect_ok") == std::string::npos) continue;
+        const std::size_t marker = video_line.find("plaintext_hex=");
+        if (marker != std::string::npos) {
+            expected_hex = video_line.substr(marker + 14);
+            auto comma = expected_hex.find(',');
+            if (comma != std::string::npos) expected_hex.resize(comma);
+        }
+        break;
+    }
+    auto expected = kobuz::bytes::from_hex(expected_hex);
+    if (!expected || expected->empty()) {
+        std::cerr << "Brak plaintextu w logu wideo\n";
+        return 4;
+    }
+    const std::size_t compare = std::min<std::size_t>(16, std::min(expected->size(), rtp->payload.size()));
+    const bool matches = std::equal(expected->begin(), expected->begin() +
+                                    static_cast<std::ptrdiff_t>(compare), rtp->payload.begin());
+    std::cout << "porownanie z 05_video (" << compare << " B): "
+              << (matches ? "ZGADZA SIE" : "ROZNI SIĘ") << '\n';
+    return matches ? 0 : 4;
+}
+
+// Test wektorowy: odtwarza zapytanie STUN z wlasnego zrzutu (09 + 04).
+int stun_kat(int argc, char* argv[]) {
+    const char* handoff_path = argv[2];
+    const char* hex = argv[3];
+    std::ifstream file(handoff_path, std::ios::binary);
+    std::string text((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
+    std::string local_ufrag, local_password, remote_ufrag, remote_password;
+    std::size_t pos = 0;
+    while (pos < text.size()) {
+        std::size_t consumed = 0;
+        std::string error;
+        auto value = kobuz::json::parse_one(std::string_view(text).substr(pos), consumed, error);
+        if (!value || consumed == 0) break;
+        pos += consumed;
+        for (const auto& [name, child] : value->members()) {
+            if (name == "localIceUsernameFragment") local_ufrag = std::string(child.text());
+            if (name == "localIcePassword") local_password = std::string(child.text());
+            if (name == "remoteIceUsernameFragment") remote_ufrag = std::string(child.text());
+            if (name == "remoteIcePassword") remote_password = std::string(child.text());
+        }
+    }
+    auto wire = kobuz::bytes::from_hex(hex);
+    if (!wire || wire->size() < 20) {
+        std::cerr << "Zly hex pakietu\n";
+        return 2;
+    }
+    // Opcjonalnie: tryb (nat/icecheck/nominated), priorytet i tie-breaker
+    // jako hex - pozwala zweryfikowac rowniez faze ICE, nie tylko NATT.
+    std::string mode = argc > 4 ? argv[4] : "nat";
+    std::uint64_t priority = 0x6e0001ffu;
+    if (argc > 5) {
+        auto parsed = kobuz::bytes::from_hex(argv[5]);
+        if (parsed && parsed->size() == 4) {
+            priority = (std::uint64_t((*parsed)[0]) << 24) |
+                       (std::uint64_t((*parsed)[1]) << 16) |
+                       (std::uint64_t((*parsed)[2]) << 8) | (*parsed)[3];
+        }
+    }
+    std::uint64_t tie_breaker = 0x4242424242424242ull;
+    if (argc > 6) {
+        auto parsed = kobuz::bytes::from_hex(argv[6]);
+        if (parsed && parsed->size() == 8) {
+            tie_breaker = 0;
+            for (const auto byte : *parsed) tie_breaker = (tie_breaker << 8) | byte;
+        }
+    }
+    const auto stun_mode = mode == "icecheck" ? kobuz::net::StunMode::IceCheck
+                           : mode == "nominated" ? kobuz::net::StunMode::Nominated
+                                                 : kobuz::net::StunMode::NatOnly;
+    std::array<std::uint8_t, 12> transaction{};
+    std::copy(wire->begin() + 8, wire->begin() + 20, transaction.begin());
+    kobuz::net::StunCredentials credentials{local_ufrag, local_password,
+                                            remote_ufrag, remote_password};
+    const auto built = kobuz::net::build_binding_request(
+        credentials, transaction, priority, stun_mode, tie_breaker);
+    std::cout << "expected " << wire->size() << " B, built " << built.size() << " B\n";
+    std::cout << "expected: " << kobuz::bytes::to_hex(*wire) << '\n';
+    std::cout << "built:    " << kobuz::bytes::to_hex(built) << '\n';
+    std::cout << (built == *wire ? "KAT: ZGODNY" : "KAT: ROZNI SIĘ") << '\n';
+    return built == *wire ? 0 : 4;
+}
+
+int signal_check(const char* path) {
+    kobuz::SessionConfig config;
+    std::string error;
+    if (!kobuz::load_handoff(path, config, error)) {
+        std::cerr << "Blad handoffu: " << error << '\n';
+        return 2;
+    }
+    std::string host;
+    std::uint16_t port = 0;
+    bool secure = true;
+    if (!split_endpoint(config.rtsps_endpoint, host, port, secure)) {
+        std::cerr << "Niepoprawny endpoint RTSPS: " << config.rtsps_endpoint << '\n';
+        return 2;
+    }
+
+    kobuz::control::RtspClient rtsp(config.session_id);
+    if (!rtsp.connect(host, port, "/rtsp", error, secure)) {
+        std::cerr << "Polaczenie WS: " << error << '\n';
+        return 3;
+    }
+    std::cout << "WS polaczony: " << host << ':' << port << "/rtsp\n";
+
+    auto show = [](std::string_view name, const kobuz::control::RtspResponse& response,
+                   std::string& err) {
+        if (!err.empty()) {
+            std::cerr << name << ": " << err << '\n';
+            return false;
+        }
+        std::cout << name << ": HTTP " << response.status << ' ' << response.reason << '\n';
+        return response.status == 200;
+    };
+
+    auto options = rtsp.options(config.rtsps_endpoint, error);
+    if (!show("OPTIONS", options, error)) return 4;
+    auto describe = rtsp.describe(config.rtsps_endpoint, error);
+    if (!show("DESCRIBE", describe, error)) return 4;
+    std::cout << "DESCRIBE SDP: " << describe.body.size() << " bajtow\n";
+
+    auto setup = rtsp.setup(config.rtsps_endpoint, "video/0/0", error);
+    if (!show("SETUP", setup, error)) return 4;
+    std::cout << "Session: " << rtsp.session_header() << '\n';
+
+    kobuz::sdp::AnnounceInput announce;
+    announce.width = config.width;
+    announce.height = config.height;
+    announce.fps = config.fps;
+    announce.bitrate_kbps = config.max_bitrate_kbps;
+    announce.packet_size = static_cast<std::uint32_t>(config.packet_size);
+    announce.local_address = config.local_address;
+    announce.client_bundle_port = config.bundle_port;
+    announce.ice_ufrag = config.ice_ufrag;
+    announce.ice_password = config.ice_password;
+    announce.dtls_fingerprint = config.local_dtls_fingerprint;
+    announce.encryption_key_hex = config.srtp_key_hex;
+    const std::string sdp = kobuz::sdp::build_announce(announce);
+
+    auto announced = rtsp.announce(config.rtsps_endpoint, sdp, error);
+    if (!show("ANNOUNCE", announced, error)) return 4;
+    std::cout << "PLAY nie wysłano (gra nie zostala uruchomiona)\n";
+    return 0;
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+    if (argc < 2) {
+        help();
+        return 0;
+    }
+    const std::string_view command = argv[1];
+    if (command == "--help" || command == "-h") {
+        help();
+        return 0;
+    }
+    if (command == "--selftest") {
+        const int failed = kobuz::run_selftest();
+        if (failed == 0) {
+            std::cout << "selftest: OK\n";
+            return 0;
+        }
+        std::cerr << "selftest: " << failed << " niepowodzen\n";
+        return 1;
+    }
+    if (command == "--handoff") {
+        if (argc < 3) {
+            std::cerr << "Podaj sciezke do handoff.json\n";
+            return 2;
+        }
+        kobuz::SessionConfig config;
+        std::string error;
+        if (!kobuz::load_handoff(argv[2], config, error)) {
+            std::cerr << "Blad handoffu: " << error << '\n';
+            return 2;
+        }
+        std::cout << kobuz::describe(config) << '\n';
+        return 0;
+    }
+    if (command == "--decode-test") {
+        if (argc < 3) {
+            std::cerr << "Uzycie: kobuz --decode-test PLIK.264\n";
+            return 2;
+        }
+        kobuz::media::DecodeStats stats;
+        std::string decode_error;
+        if (!kobuz::media::decode_file(argv[2], stats, decode_error)) {
+            std::cerr << "Dekodowanie nie udane: " << decode_error << '\n';
+            return 4;
+        }
+        std::cout << "DECODE OK: packets=" << stats.packets << " frames=" << stats.frames
+                  << " " << stats.width << 'x' << stats.height << " pix_fmt="
+                  << kobuz::media::pixel_format_name(stats.pixel_format) << '\n';
+        return 0;
+    }
+    if (command == "--stun-kat") {
+        if (argc < 4) {
+            std::cerr << "Uzycie: kobuz --stun-kat HANDOFF HEX\n";
+            return 2;
+        }
+        return stun_kat(argc, argv);
+    }
+    if (command == "--stream") {
+        if (argc < 5) {
+            std::cerr << "Uzycie: kobuz --stream HANDOFF SEKUNDY PLIK.264\n";
+            return 2;
+        }
+        int seconds = 15;
+        try { seconds = std::stoi(argv[3]); } catch (...) { /* domyslne 15 s */ }
+        return stream_session(argv[2], seconds, argv[4]);
+    }
+    if (command == "--play") {
+        if (argc < 4) {
+            std::cerr << "Uzycie: kobuz --play HANDOFF SEKUNDY\n";
+            return 2;
+        }
+        int seconds = 15;
+        try { seconds = std::stoi(argv[3]); } catch (...) { /* domyslne 15 s */ }
+        return stream_session(argv[2], seconds, "captures/live_play.264", true);
+    }
+    if (command == "--srtp-check") {
+        if (argc < 5) {
+            std::cerr << "Uzycie: kobuz --srtp-check HANDOFF CSV VIDEOLOG\n";
+            return 2;
+        }
+        return srtp_check(argv[2], argv[3], argv[4]);
+    }
+    if (command == "--signal-check") {
+        if (argc < 3) {
+            std::cerr << "Podaj sciezke do handoff.json\n";
+            return 2;
+        }
+        return signal_check(argv[2]);
+    }
+    std::cerr << "Nieznana komenda: " << command << '\n';
+    help();
+    return 2;
+}

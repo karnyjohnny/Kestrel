@@ -1,0 +1,3 @@
+add_executable(kobuz_wire_tests wire_tests.cpp)
+target_link_libraries(kobuz_wire_tests PRIVATE kobuz_core)
+add_test(NAME wire_formats COMMAND kobuz_wire_tests)
