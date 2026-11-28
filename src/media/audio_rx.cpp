@@ -60,20 +60,19 @@ bool parse_red(std::span<const std::uint8_t> payload,
     std::size_t total_redundant = 0;
     for (const auto& [_, length] : headers) total_redundant += length;
     if (offset + total_redundant > payload.size()) return false;
-    // GFN (inaczej niz RFC 2198) umieszcza dane redundantne PO danych
-    // pierwotnych — primary to srodkowy fragment, nie koncowka.
-    const std::size_t primary_end = payload.size() - total_redundant;
-    if (primary_end <= offset || primary_end - offset > kMaxOpusBytes) return false;
-    primary.assign(payload.begin() + static_cast<std::ptrdiff_t>(offset),
-                   payload.begin() + static_cast<std::ptrdiff_t>(primary_end));
+    // Jak w C11 (kn_arx.c): dane redundantne sa PRZED primary, primary
+    // to ostatni blok (out_off = hdrs_end + suma dlugosci blokow).
     redundant.clear();
-    std::size_t block_offset = primary_end;
+    std::size_t block_offset = offset;
     for (const auto& [timestamp_offset, length] : headers) {
+        if (block_offset + length > payload.size()) return false;
         redundant.push_back({timestamp_offset,
                              std::vector<std::uint8_t>(payload.begin() + static_cast<std::ptrdiff_t>(block_offset),
                                                        payload.begin() + static_cast<std::ptrdiff_t>(block_offset + length))});
         block_offset += length;
     }
+    if (block_offset >= payload.size() || payload.size() - block_offset > kMaxOpusBytes) return false;
+    primary.assign(payload.begin() + static_cast<std::ptrdiff_t>(block_offset), payload.end());
     return true;
 }
 

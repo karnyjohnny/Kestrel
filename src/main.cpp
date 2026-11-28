@@ -1525,7 +1525,43 @@ int audio_probe(const char* dump_path, const char* kmi_path,
     return 0;
 }
 
+namespace {
+LONG WINAPI crash_handler(EXCEPTION_POINTERS* pointers) {
+    const auto* record = pointers ? pointers->ExceptionRecord : nullptr;
+    const void* address = record ? record->ExceptionAddress : nullptr;
+    HMODULE module = nullptr;
+    if (address) {
+        GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                           GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                           static_cast<LPCSTR>(address), &module);
+    }
+    char module_name[MAX_PATH]{};
+    if (module) GetModuleFileNameA(module, module_name, MAX_PATH);
+    const auto base = reinterpret_cast<std::uintptr_t>(module);
+    KLOG("lifecycle", "CRASH code=" << (record ? record->ExceptionCode : 0)
+         << " addr=" << address << " module=" << module_name
+         << " module_offset="
+         << (address && module ? reinterpret_cast<std::uintptr_t>(address) - base : 0)
+         << " tid=" << GetCurrentThreadId());
+    void* frames[16]{};
+    const USHORT frame_count = CaptureStackBackTrace(0, 16, frames, nullptr);
+    for (USHORT i = 0; i < frame_count; ++i) {
+        HMODULE frame_module = nullptr;
+        GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                           GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                           static_cast<LPCSTR>(frames[i]), &frame_module);
+        char name[MAX_PATH]{};
+        if (frame_module) GetModuleFileNameA(frame_module, name, MAX_PATH);
+        KLOG("lifecycle", "CRASH frame " << i << " " << name << "+"
+             << (reinterpret_cast<std::uintptr_t>(frames[i]) -
+                 reinterpret_cast<std::uintptr_t>(frame_module)));
+    }
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+}  // namespace
+
 int main(int argc, char** argv) {
+    SetUnhandledExceptionFilter(crash_handler);
     if (argc < 2) {
         help();
         return 0;

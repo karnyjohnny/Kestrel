@@ -52,6 +52,10 @@ struct AudioPlayer::Impl {
     IAudioClient* client = nullptr;
     IAudioRenderClient* render_client = nullptr;
     UINT32 buffer_frames = 0;
+    WORD device_bits = 0;
+    WORD device_channels = 0;
+    WORD device_tag = 0;
+    UINT16 device_block_align = 0;
     HANDLE mmcss_task = nullptr;
 
     const AVCodec* codec = nullptr;
@@ -116,6 +120,17 @@ struct AudioPlayer::Impl {
         if (FAILED(hr)) { error = hr_error("IAudioClient::Initialize", hr); return false; }
         hr = client->GetBufferSize(&buffer_frames);
         if (FAILED(hr)) { error = hr_error("GetBufferSize", hr); return false; }
+        WAVEFORMATEX* mix = nullptr;
+        hr = client->GetMixFormat(&mix);
+        if (SUCCEEDED(hr) && mix) {
+            device_bits = mix->wBitsPerSample;
+            device_channels = mix->nChannels;
+            device_tag = mix->wFormatTag;
+            device_block_align = mix->nBlockAlign;
+            KLOG("audio", "WASAPI mix: tag=" << device_tag << " bits=" << device_bits
+                 << " channels=" << device_channels << " blockAlign=" << device_block_align);
+            CoTaskMemFree(mix);
+        }
         hr = client->GetService(IID_IAudioRenderClient,
                                 reinterpret_cast<void**>(&render_client));
         if (FAILED(hr)) { error = hr_error("GetService(IAudioRenderClient)", hr); return false; }
@@ -200,10 +215,30 @@ struct AudioPlayer::Impl {
         if (write == 0) return;
         BYTE* data = nullptr;
         if (FAILED(render_client->GetBuffer(write, &data))) return;
-        const std::size_t floats = static_cast<std::size_t>(write) * kChannels;
-        std::memcpy(data, &pcm[0], floats * sizeof(float));
+        const std::size_t floats = std::min<std::size_t>(
+            static_cast<std::size_t>(write) * kChannels, pcm.size());
+        if (write == 0 || data == nullptr || floats == 0) return;
+        if (stats.render_calls <= 3 || stats.render_calls % 1000 == 0) {
+            KLOG("audio", "render write=" << write << " floats=" << floats
+                 << " pcm=" << pcm.size() << " padding=" << padding
+                 << " bufFrames=" << buffer_frames << " data=" << data);
+        }
+        if (device_bits == 32 && device_channels == kChannels &&
+            device_block_align == kChannels * sizeof(float)) {
+            std::memcpy(data, &pcm[0], floats * sizeof(float));
+        } else if (device_bits == 16 && device_channels == kChannels &&
+                   device_block_align == kChannels * sizeof(std::int16_t)) {
+            auto* out = reinterpret_cast<std::int16_t*>(data);
+            for (std::size_t i = 0; i < floats; ++i) {
+                const float v = std::clamp(pcm[i], -1.0f, 1.0f);
+                out[i] = static_cast<std::int16_t>(v < 0 ? v * 32768.0f : v * 32767.0f);
+            }
+        } else {
+            // Nieznany format — nie ryzykujemy przepełnienia bufora.
+            return;
+        }
         pcm.erase(pcm.begin(), pcm.begin() + static_cast<std::ptrdiff_t>(floats));
-        render_client->ReleaseBuffer(write, 0);
+        render_client->ReleaseBuffer(static_cast<UINT32>(floats / kChannels), 0);
         if (!started) {
             if (FAILED(client->Start())) return;
             started = true;
