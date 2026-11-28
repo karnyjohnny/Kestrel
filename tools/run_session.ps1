@@ -6,6 +6,7 @@ param(
     [switch]$Reuse,
     [int]$ReuseSeconds = 120,
     [switch]$Play,
+    [switch]$FreeTier,
     [int]$MaxAttempts = 4
 )
 
@@ -91,7 +92,9 @@ Stamp 'handoff gotowy, uruchamiam klienta'
 if ($Client -in @('kobuz', 'both')) {
     $video = Join-Path $OutDir 'kobuz.264'
     if ($Play) {
-        & (Join-Path $root 'build\src\kobuz.exe') --play $handoff $Seconds 2>&1 |
+        $playArgs = @('--play', $handoff, $Seconds)
+        if ($FreeTier) { $playArgs += '--free-tier' }
+        & (Join-Path $root 'build\src\kobuz.exe') @playArgs 2>&1 |
             Tee-Object (Join-Path $OutDir 'kobuz.log')
     } else {
         & (Join-Path $root 'build\src\kobuz.exe') --stream $handoff $Seconds $video 2>&1 |
