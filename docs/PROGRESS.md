@@ -72,3 +72,15 @@ taktowania `Sleep`, inaczej vsync fałszuje pomiar i może zablokować pętlę.
 - `tools/run_captured_session.ps1` — automat + przechwyt pktmon. Uwaga:
   pktmon przy obecnych filtrach zapisuje 0 pakietów (wymaga uprawnień
   lub innego interfejsu) — nie polegać na nim bez weryfikacji.
+
+### Kamień M4/M6 — stan po sesji 180 s (2026-11-28)
+
+`captures/auto_kobuz_final_long2`: **rc=0**, 56 391/56 391 pakietów wideo,
+10 589 AU, 0 odrzuconych; audio 36 160/36 160 SRTP, 36 158 Opus
+zdekodowanych, `decerr=0`, 0 crashy. Obraz organoleptycznie idealny, bez
+narastających artefaktów. Dźwięk dekoduje się poprawnie po przywróceniu
+kolejności RED z C11 i usunięciu `memcpy` w renderze WASAPI.
+
+Pozostałe do strojenia: pre-roll rośnie 85 → 200 ms w 3 minuty i underruny
+~64/3 min (cel: 60–80 ms i <10/min). To nie blokuje dźwięku, ale warto
+porównać `kn_audio_feed_plan` z `artifacts/legacy/src/kn_audio.c`.
