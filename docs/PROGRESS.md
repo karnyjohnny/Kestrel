@@ -84,3 +84,14 @@ kolejności RED z C11 i usunięciu `memcpy` w renderze WASAPI.
 Pozostałe do strojenia: pre-roll rośnie 85 → 200 ms w 3 minuty i underruny
 ~64/3 min (cel: 60–80 ms i <10/min). To nie blokuje dźwięku, ale warto
 porównać `kn_audio_feed_plan` z `artifacts/legacy/src/kn_audio.c`.
+
+### Test 300 s — świat gry, dźwięk i obraz (2026-11-28)
+
+`captures/auto_kobuz_world_audio`: **rc=0**, 114 636/114 636 pakietów wideo,
+16 099 AU, 0 odrzuconych; audio 59 478/59 478 SRTP, 59 480 Opus,
+`decerr=0`, 0 crashy. Użytkownik po kliknięciu Launch słyszał dźwięk menu
+i klikania w ustawieniach z właściwym timingiem; glitch'i pojawiały się tylko
+na starcie streamu i znikały po rozgrzaniu.
+
+Do strojenia: pre-roll 85 → 200 ms i 104 underruny w 5 min
+(zlecenie dla codespace w `docs/AI_HANDOFF.md`).
