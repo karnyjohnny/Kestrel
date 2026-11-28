@@ -192,6 +192,12 @@ struct AudioPlayer::Impl {
     void render() {
         if (!client || !render_client) return;
         ++stats.render_calls;
+        if (stats.render_calls <= 5 || stats.render_calls % 500 == 0) {
+            KLOG("audio", "render#" << stats.render_calls << " pcm=" << pcm.size()
+                 << " started=" << started << " buf=" << buffer_frames
+                 << " bits=" << device_bits << " ch=" << device_channels
+                 << " align=" << device_block_align);
+        }
         UINT32 padding = 0;
         if (FAILED(client->GetCurrentPadding(&padding))) return;
         const auto now = std::chrono::steady_clock::now();
@@ -225,7 +231,8 @@ struct AudioPlayer::Impl {
         }
         if (device_bits == 32 && device_channels == kChannels &&
             device_block_align == kChannels * sizeof(float)) {
-            std::memcpy(data, &pcm[0], floats * sizeof(float));
+            auto* out_f = reinterpret_cast<float*>(data);
+            for (std::size_t i = 0; i < floats; ++i) out_f[i] = pcm[i];
         } else if (device_bits == 16 && device_channels == kChannels &&
                    device_block_align == kChannels * sizeof(std::int16_t)) {
             auto* out = reinterpret_cast<std::int16_t*>(data);
