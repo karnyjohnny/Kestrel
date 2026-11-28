@@ -109,6 +109,34 @@ dla modelu. Nie zakładaj, że wina jest w Serwerze: porównaj tor
 `Raw Input → pending_dx/dy → flush 8 ms → SCTP (SID 6, PPID 53, TTL 300)`
 z wymiarem „6 skoków na pełne przesunięcie ekranu".
 
+## TEST B — klient Rust (`captures/clean_retest_rust2`, 2026-11-28)
+Użytkownik uruchomi klienta sam (nasza sesja została przerwana po 36 s,
+`rc=0`). Ocena: **input płynny, bez teleportu**; ale kursor „podąża za myszką"
+— czuć niewielkie opóźnienie względem kursora lokalnego.Obraz : glitch'i przez
+pierwsze ~5 s, potem czytelnie i dobrze. Przy przełączeniu na przeglądarkę
+wykonującą JS: dźwięk przycina się i bitrate spada (potwierdzone także we
+wcześniejszej sesji Rusta z logami).
+
+## TEST C — natywny GeForce NOW (2026-11-28)
+- Okno pojawia się później (~buforuje strumień), ale **obraz jest ostry od
+  pierwszej sekundy**, zero artefaktów, pełny ekran borderless, startuje na
+  pierwszym planie, `Alt+Tab` działa.
+- Kursor: **zero delay / zero latency**, „jak lokalna mysz" — wyraźnie lepiej
+  niż w kliencie Rusta (gdzie kursor podążał) i znacznie lepiej niż w kobuzie
+  (6 skoków w teście A).
+- Gra w tle (przełączenie na przeglądarkę z JS): przez chwilę jedno „skrypnięcie",
+  potem **obraz dalej ostry jak żyletka**, dźwięk i obraz perfect. Bitrate nie
+  spada trwale.
+- Hipoteza użytkownika: kiedy **nasze okno traci fokus**, system/our code
+  „odrzuca je na tylni tor" — spadek priorytetu wątku, odcinanie mocy/łącza.
+  Natywny klient trzyma jakość w tle.
+
+Wniosek dla modelu: główny problem nie leży już w dekodowaniu ani w SRTP,
+tylko w (1) granularności inputu w kobuzie i (2) zachowaniu przy utracie
+fokusu / priorytecie wątków ipracy  w tle. Zaproponuj mierzalny eksperyment:
+`GetForegroundWindow`, `SetPriorityClass`, MMCSS, priorytet wątku audio/input,
+oraz logowanie spadków bitrate'u i `Present()` przy `WM_KILLFOCUS`.
+
 ## Twarde zasady
 - Nie cofaj commitów ani nie wprowadzaj poprawek „na ślepo" — użytkownik
   wyraźnie powiedział: nie naprawiać do zrzutów.
