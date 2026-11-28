@@ -24,10 +24,13 @@ zapisywać ręcznie:
 1. Wpisz **Test ID** (np. `1A`), wybierz zasilanie i przeglądarkę.
 2. W momencie kliknięcia **Launch** naciśnij **NOW — START STREAMU** — zapisze
    datę i godzinę z milisekundami.
-3. Pięć stoperów (START → STOP) domyślnie: *wejście do świata*, *pełny ruch
-   L→P*, *gwałtowne ruchy*, *długi płynny ruch*, *przejście w tło + powrót*.
-   Nazwy można zmieniać; każdy STOP wypisuje np. `Stoper 10.43s` i znacznik
-   czasu w dzienniku.
+3. Pięć wierszy z przyciskami **START / STOP / MARK** domyślnie: *wejście do
+   świata*, *pełny ruch L→P*, *gwałtowne ruchy*, *długi płynny ruch*,
+   *przejście w tło + powrót*. Nazwy można zmieniać:
+   - **START → STOP** daje czas trwania (`Stoper 10.43s`),
+   - **MARK** — jednoklikowy znacznik w momencie zdarzenia
+     (`T+182.50s @ 20:29:04.967`) — nie trzeba liczyć skoków kursora,
+   - kliknięcie w wynik pozwala wpisać czas ręcznie, gdy zapomniano STOP.
 4. W polu „Notatki z gry" wpisz, co dokładnie robiłeś.
 5. Po teście uzupełnij listę rozwijaną organoleptykę i naciśnij
    **ZAPISZ RAPORT**. Pliki trafią do `captures/<Test ID>_harness/`

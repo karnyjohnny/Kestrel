@@ -24,7 +24,7 @@ import os
 import subprocess
 import time
 import tkinter as tk
-from tkinter import messagebox, scrolledtext, ttk
+from tkinter import messagebox, scrolledtext, simpledialog, ttk
 
 # Windows 150% skalowanie: bez tego Tk rozciąga okno i ucina dolne wiersze.
 try:
@@ -70,10 +70,22 @@ class Stopwatch:
     def __init__(self, name: str) -> None:
         self.name = name
         self.t0: float | None = None
+        self.start_wall: str | None = None
         self.runs: list[dict] = []
 
     def start(self) -> None:
         self.t0 = time.perf_counter()
+        self.start_wall = iso_now()
+
+    def add_manual(self, seconds: float) -> None:
+        self.runs.append(
+            {
+                "start_wall": self.start_wall or "—",
+                "stop_wall": iso_now(),
+                "elapsed_s": round(seconds, 3),
+                "text": f"Stoper {fmt(seconds)} (wpisano ręcznie)",
+            }
+        )
 
     def stop(self) -> float | None:
         if self.t0 is None:
@@ -81,7 +93,7 @@ class Stopwatch:
         elapsed = time.perf_counter() - self.t0
         self.runs.append(
             {
-                "start_wall": iso_now(),
+                "start_wall": self.start_wall or iso_now(),
                 "stop_wall": iso_now(),
                 "elapsed_s": round(elapsed, 3),
                 "text": f"Stoper {fmt(elapsed)}",
@@ -210,8 +222,12 @@ class App:
         stop_frame.grid(row=1, column=0, sticky="nsew", padx=(0, 4), pady=4)
         stop_frame.columnconfigure(0, weight=1)
         ttk.Label(stop_frame, text="Nazwa", width=30, anchor="w").grid(row=0, column=0, sticky="w")
-        ttk.Label(stop_frame, text="Sterowanie", width=17, anchor="w").grid(row=0, column=1)
-        ttk.Label(stop_frame, text="Wynik", width=14, anchor="w").grid(row=0, column=2)
+        ttk.Label(stop_frame, text="Sterowanie (START/STOP lub MARK)", width=30, anchor="w").grid(
+            row=0, column=1
+        )
+        ttk.Label(stop_frame, text="Wynik (kliknij = korekta)", width=24, anchor="w").grid(
+            row=0, column=2
+        )
 
         for i, name in enumerate(DEFAULT_STOPS, start=1):
             w = Stopwatch(name)
@@ -229,8 +245,12 @@ class App:
             ttk.Button(btns, text="STOP", width=7, command=lambda w=w: self.on_stop(w)).pack(
                 side="left"
             )
-            res = ttk.Label(stop_frame, text=w.last, width=14, font=("Consolas", 9))
+            ttk.Button(btns, text="MARK", width=7, command=lambda w=w: self.on_mark(w)).pack(
+                side="left", padx=(3, 0)
+            )
+            res = ttk.Label(stop_frame, text=w.last, width=24, font=("Consolas", 9))
             res.grid(row=i, column=2, sticky="w", pady=2)
+            res.bind("<Button-1>", lambda _e, w=w: self.on_correct(w))
             w.result_widget = res
 
         # --- Prawa kolumna: organoleptyka ---
@@ -253,7 +273,7 @@ class App:
             org, 3, "Timing dźwięku",
             ["w momencie ataku", "opóźniony", "nie sprawdzałem"], "w momencie ataku",
         )
-        self._entry(org, 4, "Kursor L→P (skoki)", "0", 12)
+        self._entry(org, 4, "Kursor L→P (uwagi)", "", 16)
         self._combo(
             org, 5, "Kursor szarpnięcia",
             ["płynnie", "skacze", "czuć opóźnienie"], "płynnie",
@@ -413,6 +433,40 @@ class App:
         w.result_widget.configure(text=text, foreground="black")
         self._log(f"STOP stopera: {self._wname(w)} → {text} @ {iso_now()}")
 
+    def on_mark(self, w: Stopwatch) -> None:
+        """Jednoklikowy znacznik czasu — bez liczenia skoków i bez stoperów."""
+        wall = iso_now()
+        if self.t0_mono is not None:
+            t_plus = time.perf_counter() - self.t0_mono
+            label = f"T+{t_plus:.2f}s @ {wall[11:]}"
+        else:
+            t_plus = 0.0
+            label = f"@ {wall[11:]} (bez NOW)"
+        w.runs.append(
+            {
+                "start_wall": self.t0_wall or "—",
+                "stop_wall": wall,
+                "elapsed_s": round(t_plus, 3),
+                "text": label,
+            }
+        )
+        w.result_widget.configure(text=label, foreground="#6a1b9a")
+        self._log(f"ZNACZNIK: {self._wname(w)} → {label}")
+
+    def on_correct(self, w: Stopwatch) -> None:
+        """Ręczne wpisanie wyniku, gdy zapomniano kliknąć STOP."""
+        value = simpledialog.askfloat(
+            "Korekta stopera",
+            f"Wpisz wynik w sekundach dla:\n{self._wname(w)}",
+            parent=self.root,
+            minvalue=0.0,
+        )
+        if value is None:
+            return
+        w.add_manual(value)
+        w.result_widget.configure(text=w.last, foreground="#6a1b9a")
+        self._log(f"KOREKTA stopera: {self._wname(w)} → {w.last}")
+
     def _wname(self, w: Stopwatch) -> str:
         idx = self.watches.index(w) + 1
         return self.vars[f"stop_name_{idx}"].get().strip() or w.name
@@ -471,7 +525,7 @@ class App:
                 k: self._v(k)
                 for k in [
                     "Obraz na starcie", "Obraz w grze", "Dźwięk", "Timing dźwięku",
-                    "Kursor L→P (skoki)", "Kursor szarpnięcia", "Kursor długi ruch",
+                    "Kursor L→P (uwagi)", "Kursor szarpnięcia", "Kursor długi ruch",
                     "Kliki i scroll", "Fokus / background", "Uwagi organoleptyczne",
                 ]
             },
@@ -513,7 +567,7 @@ class App:
         o = d["organoleptyka"]
         keys = [
             "Obraz na starcie", "Obraz w grze", "Dźwięk", "Timing dźwięku",
-            "Kursor L→P (skoki)", "Kursor szarpnięcia", "Kursor długi ruch",
+            "Kursor L→P (uwagi)", "Kursor szarpnięcia", "Kursor długi ruch",
             "Kliki i scroll", "Fokus / background", "Uwagi organoleptyczne",
         ]
         L = [
