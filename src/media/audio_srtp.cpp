@@ -308,8 +308,10 @@ std::optional<std::vector<std::uint8_t>> AudioSrtpReceiver::unprotect(
         }
         // RFC 3711 §4.2: HMAC-SHA1(header || ciphertext || ROC), tag obciety
         // do 10 B (profil _80) lub 4 B (_32).
-        std::vector<std::uint8_t> mac_input(plaintext.begin(),
-                                            plaintext.begin() + static_cast<std::ptrdiff_t>(ciphertext_end));
+        // SRTP autoryzuje zaszyfrowany payload (encryption before auth) —
+        // nie liczymy HMAC po deszyfracji.
+        std::vector<std::uint8_t> mac_input(datagram.begin(),
+                                            datagram.begin() + static_cast<std::ptrdiff_t>(ciphertext_end));
         const std::uint32_t roc = rollover_counter_;
         const std::array<std::uint8_t, 4> roc_bytes{
             static_cast<std::uint8_t>(roc >> 24), static_cast<std::uint8_t>(roc >> 16),

@@ -789,3 +789,14 @@ Dodano golden test `dtls_prf_selftest()` w `--selftest`.
 W tym samym miejscu eksporter przestał polegać na własnym parsowaniu
 ClientHello/ServerHello z kabla — bierze master secret i oba randomy
 bezpośrednio z callbacku `mbedtls_ssl_set_export_keys_cb`, tak jak C11.
+
+### HMAC liczony po deszyfracji — ostatni błąd audio (2026-11-28)
+
+Nawet po poprawce PRF i offsetu saltu tag SRTP nadal się nie zgadzał.
+`AudioSrtpReceiver::unprotect` deszyfrował payload do wektora `plaintext`,
+a potem liczył HMAC-SHA1 z tego wektora. RFC 3711 wymaga odwrotnej kolejności:
+najpierw autoryzacja `RTP header || ZASZYFROWANY payload || ROC`, dopiero
+potem deszyfracja (C11 robi to w `knsrtp.c:208-238`).
+
+Po zamianie źródła HMAC na surowe bajty datagramu `kobuz --audio-probe`
+daje **DTLS/CM profil=0x1 server-half ok=8/8** na zrzucie z własnej sesji.
