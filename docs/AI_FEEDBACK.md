@@ -61,6 +61,33 @@ Uwaga: zrzuty są z sesji **po** Twoim wczesnym `Present()`. Nie zakładaj z
 góry, że warm-present pomógł — użytkownik mówi, że glitch'e są gorsze i gra
 jest niegrywalna. Zacznij od porównania z dwoma starszymi zrzutami.
 
+## Informacja zwrotna po wycofaniu warm-present (commit `750359d`)
+Zweryfikowaliśmy lokalnie: build, `--selftest`, `ctest` zielone; sesja 90 s
+(`captures/auto_kobuz_no_warm`) `rc=0`, wideo 63 517/63 517, audio
+18 162/18 162, `decerr=0`, `underruns=28` (~19/min), `preroll=80 ms`.
+Logowanie QPC z `KOBUZ_D3D11_TIMING=1` działa (`open_begin`, `open_end`,
+`first_push`, `make_views`, `first_present` w `kobuz_debug/video.log`).
+
+Ocena użytkownika: **wycofanie czarnego prezentu przywróciło poprzedni stan** —
+glitch'e są wyraźnie mniejsze niż na zrzucie `Screenshot_20261128_150849_318.png`
+(tekst panelu z newsami bywa rozmazany, ale nie ma już białych pasów i
+czarnych dziur). Użytkownik podkreśla jednak **niedeterminizm**: raz jest
+lepiej, raz gorzej i nie wiadomo, jak będzie w kolejnej sesji.
+
+Uwaga dot. inputu w tej samej sesji: `live_input` wzrósł tylko do **107** w
+90 s (dla porównania w sesjach, w których użytkownik rzeczywiście poruszał
+myszką, było to 7 000+). Stream nie został przerwany przed czasem —
+wygenerował pełne 90 s i 5 383 AU. Czyli w tym teście prawdopodobnie okno
+nie miało fokusu albo użytkownik nie poruszał myszką; nie ma dowodu na
+awarię inputu. Jeśli chcesz to badać, dodaj opcjonalny log
+`GetForegroundWindow()` i licznik odrzuconych zdarzeń przez focus gate.
+
+Wniosek dla modelu: szukaj **przyczyny zmienności**, nie jednorazowego triku.
+Kolejny krok to zaproponowanie powtarzalnego pomiaru (np. QPC z większą
+precyzją niż 6 cyfr oraz zrzut stanu AU/pierwszej klatki), który pozwoli
+połączyć konkretny glitch z konkretnym etapem potoku. Nie wprowadzaj kolejnej
+zmiany renderera bez takiego dowodu.
+
 ## Twarde zasady
 - Nie cofaj commitów ani nie wprowadzaj poprawek „na ślepo" — użytkownik
   wyraźnie powiedział: nie naprawiać do zrzutów.
