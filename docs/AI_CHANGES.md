@@ -1,5 +1,27 @@
 # Zmiany AI
 
+## 2026-11-28 — usuniecie warm-present z domyslnej sciezki
+
+**Problem:** czarny `Present(0,0)` wykonany w `open()` przed kompilacja
+shaderow i utworzeniem SRV mogl samodzielnie zmieniac stan swapchainu.
+Po tej zmianie ekran launchera/gry stawal sie czarny lub byl mocniej
+znieksztalcony niz przed warm-present.
+
+**Zmiana:** warm-present jest teraz wylaczony domyslnie. Dostepny jest
+tylko przez `KOBUZ_D3D11_WARM_PRESENT=1` jako celowy wariant diagnostyczny.
+Dodano opcjonalne `KOBUZ_D3D11_TIMING=1` z logiem `KLOG("video", ...)`
+zdarzen `open_begin`, `warm_present`, `make_views`, `open_end`,
+`first_push` i `first_present`.
+
+**Dowod:** porownanie OpenNOW: d3d11/d3d12 sink jest skonfigurowany bez
+recenznego wczesnego czarnego `Present`; GStreamer wariant korzysta z
+normalnej kolejki prezentacji oraz watchdoga startup/keyframe. Miejscowy
+benchmark D3D11VA nie wykonuje warm-present i potwierdzil dzialanie.
+
+**Status:** zweryfikowane lokalnie tylko kompilacja/testami, bez nowej sesji
+live. Niezweryfikowane organoleptycznie. Warm-present nie jest juz domyslnie
+uruchamiany.
+
 ## 2026-11-28 — pierwszy prezent D3D11
 
 **Problem:** `open()` budował swapchain, urządzenie, shadery i widoki,

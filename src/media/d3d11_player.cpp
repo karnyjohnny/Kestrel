@@ -11,9 +11,12 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdlib>
 #include <cstdio>
 #include <cstring>
 #include <vector>
+
+#include "common/debug_log.h"
 
 extern "C" {
 #include <libavcodec/avcodec.h>
@@ -139,6 +142,22 @@ struct D3D11Player::Impl {
     std::vector<ID3D11ShaderResourceView*> y_views;
     std::vector<ID3D11ShaderResourceView*> uv_views;
     ID3D11Texture2D* held_texture = nullptr;
+    bool timing_enabled = std::getenv("KOBUZ_D3D11_TIMING") != nullptr;
+    bool first_push_logged = false;
+    bool first_present_logged = false;
+
+    void timing_log(const char* event) {
+        if (!timing_enabled) return;
+        LARGE_INTEGER now{}, freq{};
+        QueryPerformanceCounter(&now);
+        QueryPerformanceFrequency(&freq);
+        const double ms = freq.QuadPart
+            ? 1000.0 * static_cast<double>(now.QuadPart) / static_cast<double>(freq.QuadPart)
+            : 0.0;
+        KLOG("video", "D3D11 timing " << event << " qpc_ms=" << ms
+             << " src=" << src_w << "x" << src_h
+             << " dst=" << dst_w << "x" << dst_h);
+    }
 
     static AVPixelFormat pick_format(AVCodecContext*, const AVPixelFormat* fmt) {
         for (const AVPixelFormat* f = fmt; *f != AV_PIX_FMT_NONE; ++f) {
@@ -214,15 +233,19 @@ struct D3D11Player::Impl {
         safe_release(back);
         if (FAILED(hr)) { error = "CreateRenderTargetView=" + hr_string(hr); return false; }
 
-        // Wyprzedzam pierwszą ramkę o jeden czarny prezent. Bez tego pierwszy
-        // obraz trafia w niewygrzany swapchain i może zostać pokazany jako
-        // niepełna/rozwieźliwa karta backbuffera.
-        context->OMSetRenderTargets(1, &rtv, nullptr);
-        const float black[4] = {0, 0, 0, 1};
-        context->ClearRenderTargetView(rtv, black);
-        hr = swap->Present(0, 0);
-        context->Flush();
-        if (FAILED(hr)) { error = "WarmPresent=" + hr_string(hr); return false; }
+        // Warm-present jest opcjonalnym wariantem diagnostycznym. Domyślnie
+        // nie zmienia stanu backbuffera przed początkiem strumienia, bo w live
+        // może wywoływać czarne/rozsypane pierwsze ekrany. Nie uruchamia się
+        // bez zmiennej środowiskowej.
+        if (std::getenv("KOBUZ_D3D11_WARM_PRESENT") != nullptr) {
+            context->OMSetRenderTargets(1, &rtv, nullptr);
+            const float black[4] = {0, 0, 0, 1};
+            context->ClearRenderTargetView(rtv, black);
+            hr = swap->Present(0, 0);
+            context->Flush();
+            if (FAILED(hr)) { error = "WarmPresent=" + hr_string(hr); return false; }
+            timing_log("warm_present");
+        }
 
         ID3DBlob* blob = nullptr;
         if (!compile_shader(device, kVertexShader, "vs_4_0", &blob, error)) return false;
@@ -276,6 +299,7 @@ struct D3D11Player::Impl {
         desc.Format = DXGI_FORMAT_R8G8_UNORM;
         const HRESULT huv = device->CreateShaderResourceView(texture, &desc, &uv_views[slice]);
         if (FAILED(huv)) { safe_release(y_views[slice]); return false; }
+        timing_log("make_views");
         return true;
     }
 
@@ -309,6 +333,10 @@ struct D3D11Player::Impl {
         ID3D11ShaderResourceView* empty[2] = {nullptr, nullptr};
         context->PSSetShaderResources(0, 2, empty);
         av_frame_unref(frame);
+        if (!first_present_logged) {
+            first_present_logged = true;
+            timing_log("first_present");
+        }
         return SUCCEEDED(hr);
     }
 };
@@ -317,6 +345,7 @@ D3D11Player::D3D11Player() : impl_(std::make_unique<Impl>()) {}
 D3D11Player::~D3D11Player() = default;
 
 bool D3D11Player::open(int width, int height, std::string& error) {
+    impl_->timing_log("open_begin");
     SetProcessDPIAware();
     impl_->src_w = width;
     impl_->src_h = height;
@@ -349,10 +378,15 @@ bool D3D11Player::open(int width, int height, std::string& error) {
     result = avcodec_open2(impl_->decoder, impl_->codec, nullptr);
     if (result < 0) { error = "avcodec_open2 nie udal sie"; return false; }
     if (!impl_->make_renderer(error)) return false;
+    impl_->timing_log("open_end");
     return true;
 }
 
 bool D3D11Player::push(const std::uint8_t* au, std::size_t size, std::string& error) {
+    if (!impl_->first_push_logged) {
+        impl_->first_push_logged = true;
+        impl_->timing_log("first_push");
+    }
     std::uint8_t* packet_data = nullptr;
     int packet_size = 0;
     const int used = av_parser_parse2(impl_->parser, impl_->decoder, &packet_data, &packet_size,
