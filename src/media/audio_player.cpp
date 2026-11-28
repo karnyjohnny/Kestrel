@@ -31,6 +31,10 @@ constexpr int kChannels = 2;
 constexpr std::chrono::milliseconds kPumpTick{10};
 constexpr std::size_t kMaxQueuedFrames = 80;
 constexpr std::uint32_t kMaxQueuedSpan = 9600;  // 200 ms przy 48 kHz
+constexpr int kInitialPrerollMs = 80;
+constexpr int kMinPrerollMs = 60;
+constexpr int kMaxPrerollMs = 80;
+constexpr int kPrerollStepMs = 5;
 
 struct EncodedFrame {
     std::uint32_t timestamp = 0;
@@ -78,7 +82,7 @@ struct AudioPlayer::Impl {
     int late_burst = 0;
 
     bool started = false;
-    int preroll_ms = 80;
+    int preroll_ms = kInitialPrerollMs;
     std::chrono::steady_clock::time_point stable_since{};
     std::chrono::steady_clock::time_point last_underrun{};
     AudioStats stats;
@@ -205,7 +209,7 @@ struct AudioPlayer::Impl {
             // Nie wolno robic Stop()+Reset() — zamienilo by krotki brak
             // pakietow na klikniecie i pelny pre-roll od zera.
             if (now - last_underrun > std::chrono::seconds(2)) {
-                preroll_ms = std::min(200, preroll_ms + 5);
+                preroll_ms = std::min(kMaxPrerollMs, preroll_ms + kPrerollStepMs);
                 ++stats.underruns;
                 last_underrun = now;
                 stable_since = now;
@@ -251,8 +255,9 @@ struct AudioPlayer::Impl {
             started = true;
             stable_since = now;
             KLOG("audio", "WASAPI start — pre-roll " << preroll_ms << " ms");
-        } else if (preroll_ms > 60 && now - stable_since > std::chrono::seconds(20)) {
-            preroll_ms -= 5;
+        } else if (preroll_ms > kMinPrerollMs &&
+                   now - stable_since > std::chrono::seconds(20)) {
+            preroll_ms -= kPrerollStepMs;
             stable_since = now;
             KLOG("audio", "WASAPI stabilny — pre-roll " << preroll_ms << " ms");
         }
